@@ -42,10 +42,50 @@ func TestNeedsPreviewProxy(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "flac_audio",
+			name: "flac_audio_native",
 			probe: &engine.MediaProbe{
 				Path:         "/tmp/song.flac",
 				AudioStreams: []engine.AudioStreamInfo{{Codec: "flac"}},
+			},
+			want: false,
+		},
+		{
+			name: "mp3_audio_native",
+			probe: &engine.MediaProbe{
+				Path:         "/tmp/song.mp3",
+				AudioStreams: []engine.AudioStreamInfo{{Codec: "mp3"}},
+			},
+			want: false,
+		},
+		{
+			name: "wav_audio_native",
+			probe: &engine.MediaProbe{
+				Path:         "/tmp/song.wav",
+				AudioStreams: []engine.AudioStreamInfo{{Codec: "pcm_s16le"}},
+			},
+			want: false,
+		},
+		{
+			name: "ogg_audio_native",
+			probe: &engine.MediaProbe{
+				Path:         "/tmp/song.ogg",
+				AudioStreams: []engine.AudioStreamInfo{{Codec: "vorbis"}},
+			},
+			want: false,
+		},
+		{
+			name: "m4a_audio_proxy",
+			probe: &engine.MediaProbe{
+				Path:         "/tmp/song.m4a",
+				AudioStreams: []engine.AudioStreamInfo{{Codec: "aac"}},
+			},
+			want: true,
+		},
+		{
+			name: "opus_audio_proxy",
+			probe: &engine.MediaProbe{
+				Path:         "/tmp/song.opus",
+				AudioStreams: []engine.AudioStreamInfo{{Codec: "opus"}},
 			},
 			want: true,
 		},
@@ -107,14 +147,14 @@ func TestBuildProxyArgs(t *testing.T) {
 		t.Fatalf("expected >240 MiB MKV to transcode to 480p instead of stream-copying, got %v", bigArgs)
 	}
 
-	// Audio-only FLAC should transcode audio only (-vn)
-	flacProbe := &engine.MediaProbe{
-		Path:         "/tmp/song.flac",
-		AudioStreams: []engine.AudioStreamInfo{{Codec: "flac"}},
+	// Audio-only M4A should transcode audio only (-vn -c:a flac)
+	m4aProbe := &engine.MediaProbe{
+		Path:         "/tmp/song.m4a",
+		AudioStreams: []engine.AudioStreamInfo{{Codec: "aac"}},
 	}
-	flacArgs := BuildProxyArgs("/tmp/song.flac", flacProbe, "/tmp/out.mp4")
-	if !slices.Contains(flacArgs, "-vn") || !slices.Contains(flacArgs, "aac") || slices.Contains(flacArgs, "+faststart") {
-		t.Fatalf("expected -vn aac proxy without +faststart for flac, got %v", flacArgs)
+	m4aArgs := BuildProxyArgs("/tmp/song.m4a", m4aProbe, "/tmp/out.flac")
+	if !slices.Contains(m4aArgs, "-vn") || !slices.Contains(m4aArgs, "flac") || !slices.Contains(m4aArgs, "s16") || slices.Contains(m4aArgs, "+faststart") {
+		t.Fatalf("expected -vn flac proxy without +faststart for m4a, got %v", m4aArgs)
 	}
 }
 
@@ -146,13 +186,13 @@ func TestCanFastRemuxProxyAndNoFaststart(t *testing.T) {
 		t.Fatalf("expected VP9 WebM not to qualify for fast remux")
 	}
 
-	flacAudio := &engine.MediaProbe{
-		Path:         "/tmp/song.flac",
+	m4aAudio := &engine.MediaProbe{
+		Path:         "/tmp/song.m4a",
 		SizeBytes:    30 << 20,
-		AudioStreams: []engine.AudioStreamInfo{{Codec: "flac"}},
+		AudioStreams: []engine.AudioStreamInfo{{Codec: "aac"}},
 	}
-	if !CanFastRemuxProxy(flacAudio) {
-		t.Fatalf("expected small audio-only FLAC to qualify for fast proxy")
+	if !CanFastRemuxProxy(m4aAudio) {
+		t.Fatalf("expected small audio-only M4A to qualify for fast proxy")
 	}
 
 	if runtime.GOOS == "darwin" {

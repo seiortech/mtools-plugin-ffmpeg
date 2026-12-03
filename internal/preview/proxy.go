@@ -21,25 +21,31 @@ func NeedsPreviewProxy(probe *engine.MediaProbe) bool {
 		return false
 	}
 	ext := strings.ToLower(filepath.Ext(probe.Path))
-	switch ext {
-	case ".mkv", ".webm", ".avi", ".flv", ".ts", ".m2ts", ".mts", ".vob", ".ogv", ".ogg", ".opus", ".flac", ".wmv":
-		return true
-	}
-
-	if probe.HasVideo() {
-		vc := strings.ToLower(probe.VideoStreams[0].Codec)
-		switch vc {
-		case "h264", "avc", "avc1":
+	if !probe.HasVideo() {
+		switch ext {
+		case ".wav", ".mp3", ".ogg", ".oga", ".flac":
 			return false
-		case "hevc", "h265", "hev1", "hvc1":
-			return runtime.GOOS == "linux"
-		case "prores", "prores_ks":
-			return runtime.GOOS != "darwin"
 		default:
 			return true
 		}
 	}
-	return false
+
+	switch ext {
+	case ".mkv", ".webm", ".avi", ".flv", ".ts", ".m2ts", ".mts", ".vob", ".ogv", ".wmv":
+		return true
+	}
+
+	vc := strings.ToLower(probe.VideoStreams[0].Codec)
+	switch vc {
+	case "h264", "avc", "avc1":
+		return false
+	case "hevc", "h265", "hev1", "hvc1":
+		return runtime.GOOS == "linux"
+	case "prores", "prores_ks":
+		return runtime.GOOS != "darwin"
+	default:
+		return true
+	}
 }
 
 // MaxRemuxProxyBytes caps stream-copy remux proxies safely below the host's
@@ -59,12 +65,12 @@ func CanFastRemuxProxy(probe *engine.MediaProbe) bool {
 	return vc == "h264" || vc == "avc" || vc == "avc1" || ((vc == "hevc" || vc == "h265" || vc == "hev1" || vc == "hvc1") && runtime.GOOS != "linux")
 }
 
-// BuildProxyArgs returns deterministic FFmpeg arguments to create a playable MP4/M4A proxy.
+// BuildProxyArgs returns deterministic FFmpeg arguments to create a playable MP4/FLAC proxy.
 func BuildProxyArgs(filePath string, probe *engine.MediaProbe, outPath string) []string {
 	args := []string{"-nostdin", "-y", "-hide_banner", "-i", filePath}
 
 	if probe != nil && !probe.HasVideo() {
-		return append(args, "-vn", "-c:a", "aac", "-b:a", "160k", outPath)
+		return append(args, "-vn", "-c:a", "flac", "-compression_level", "1", "-sample_fmt", "s16", "-ar", "44100", "-ac", "2", outPath)
 	}
 
 	canCopyVideo := false
@@ -171,7 +177,11 @@ func BuildPlayableProxyWithHW(ctx context.Context, ffmpegBin, filePath string, p
 	pctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 
-	tmp := outPath + ".tmp.mp4"
+	ext := filepath.Ext(outPath)
+	if ext == "" {
+		ext = ".mp4"
+	}
+	tmp := outPath + ".tmp" + ext
 	if hwArgs, ok := BuildHardwareProxyArgsWithHW(filePath, probe, hw, tmp); ok {
 		if err := exec.CommandContext(pctx, ffmpegBin, hwArgs...).Run(); err == nil {
 			return os.Rename(tmp, outPath)

@@ -1686,7 +1686,7 @@ func describeProxyRequirement(probe *engine.MediaProbe) string {
 		vc := strings.ToUpper(probe.VideoStreams[0].Codec)
 		return fmt.Sprintf("%s (%s) needs a 480p H.264 preview proxy for smooth playback. You can still configure and export immediately.", ext, vc)
 	}
-	return fmt.Sprintf("%s audio needs a quick AAC preview proxy, or you can export directly.", ext)
+	return fmt.Sprintf("%s audio needs a quick audio preview proxy, or you can export directly.", ext)
 }
 
 func (a *App) startProxyBuildLocked(parentCtx context.Context, mode string, seq uint64, probe *engine.MediaProbe) {
@@ -1724,7 +1724,11 @@ func (a *App) startProxyBuildLocked(parentCtx context.Context, mode string, seq 
 
 	go func() {
 		defer cancel()
-		proxyName := fmt.Sprintf("ff_%s_proxy_%d.mp4", m, rev)
+		proxyExt := ".mp4"
+		if !probe.HasVideo() {
+			proxyExt = ".flac"
+		}
+		proxyName := fmt.Sprintf("ff_%s_proxy_%d%s", m, rev, proxyExt)
 		err := preview.BuildPlayableProxyWithHW(xctx, ffBin, filePath, probe, hwPlan, filepath.Join(assetsDir, proxyName))
 		if xctx.Err() != nil {
 			return
