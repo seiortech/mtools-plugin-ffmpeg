@@ -1285,6 +1285,7 @@ func renderFilesPanel(ms ModeSession) pluginapi.UINode {
 						Variant:  "danger",
 						Width:    28,
 						Height:   28,
+						Tooltip:  "Remove file",
 					}),
 				},
 			},
