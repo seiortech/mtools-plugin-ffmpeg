@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -164,6 +165,9 @@ type State struct {
 	HasFFprobe         bool
 	FFmpegPath         string
 	FFprobePath        string
+	FFmpegDownloading  bool
+	FFmpegDownloadPct  float64
+	FFmpegDownloadMsg  string
 	OutputDir          string
 	VideoPreviewMode   string
 	TimelineFilmstrip  bool
@@ -291,20 +295,31 @@ type modeLoadCtrl struct {
 type App struct {
 	dataDir string
 
-	mu              sync.Mutex
-	state           State
-	session         *pluginapi.UISession
-	assetsDir       string
-	settingsFile    string
-	settingsModTime time.Time
-	modeWorkers     map[string]*modeLoadCtrl
-	lastRender      time.Time
+	mu                 sync.Mutex
+	renderMu           sync.Mutex
+	workers            sync.WaitGroup
+	closeOnce          sync.Once
+	closed             bool
+	state              State
+	session            *pluginapi.UISession
+	assetsDir          string
+	settingsFile       string
+	settingsModTime    time.Time
+	appSettingsFile    string
+	appSettingsModTime time.Time
+	modeWorkers        map[string]*modeLoadCtrl
+	dlCancel           context.CancelFunc
+	hwProbeCancel      context.CancelFunc
+	hwProbingPath      string
+	lastRender         time.Time
 
 	queueMgr *queue.Manager
 	ffCache  cachedBin
 	fpCache  cachedBin
 	hwCache  cachedHWCaps
 }
+
+var _ pluginapi.LiveUICloser = (*App)(nil)
 
 func NewApp(dataDir string) *App {
 	a := &App{
@@ -360,10 +375,20 @@ func NewApp(dataDir string) *App {
 		},
 	}
 	ApplyConvertPreset(&a.state, "universal_mp4")
-	a.queueMgr = queue.NewManager(func() {
-		a.syncQueueAndRender(false)
+	a.queueMgr = queue.NewManager(func(force bool) {
+		a.syncQueueAndRender(force)
 	})
 	return a
+}
+
+func (a *App) loggerLocked() *slog.Logger {
+	var base *slog.Logger
+	if a.session != nil {
+		base = a.session.Logger()
+	} else {
+		base = pluginapi.DefaultLogger()
+	}
+	return base.With("component", "liveui")
 }
 
 func (a *App) Open(ctx context.Context, params pluginapi.UIOpenParams, session *pluginapi.UISession) (pluginapi.UITree, error) {
@@ -371,6 +396,9 @@ func (a *App) Open(ctx context.Context, params pluginapi.UIOpenParams, session *
 	a.session = session
 	if session != nil {
 		a.assetsDir = session.AssetsDir()
+		if a.queueMgr != nil {
+			a.queueMgr.SetLogger(session.Logger())
+		}
 	}
 	if params.Viewport.Width > 0 {
 		a.state.ViewportW = params.Viewport.Width
@@ -383,15 +411,27 @@ func (a *App) Open(ctx context.Context, params pluginapi.UIOpenParams, session *
 	} else if a.dataDir != "" {
 		a.settingsFile = filepath.Join(a.dataDir, "settings.json")
 	}
+	a.appSettingsFile = strings.TrimSpace(params.Settings["app_settings_file"])
 	if a.settingsFile != "" {
 		if info, err := os.Stat(a.settingsFile); err == nil {
 			a.settingsModTime = info.ModTime()
 		}
 	}
-	a.applySettingsLocked(params.Settings)
-	a.refreshHelpersLocked()
+	if a.appSettingsFile != "" {
+		if info, err := os.Stat(a.appSettingsFile); err == nil {
+			a.appSettingsModTime = info.ModTime()
+		}
+	}
+	a.applySettingsLocked(params.Settings, true)
+	a.refreshHelpersLocked(ctx)
+	log := a.loggerLocked()
+	hasFF := a.state.HasFFmpeg
+	hasFP := a.state.HasFFprobe
+	vpW, vpH := a.state.ViewportW, a.state.ViewportH
 	tree := RenderTree(a.state)
 	a.mu.Unlock()
+
+	log.Info("Live UI opened", "viewport_w", vpW, "viewport_h", vpH, "has_ffmpeg", hasFF, "has_ffprobe", hasFP)
 	return tree, nil
 }
 
@@ -408,32 +448,73 @@ func (a *App) workerCtrlLocked(mode string) *modeLoadCtrl {
 	return ctrl
 }
 
-func (a *App) Close() {
-	a.mu.Lock()
-	for _, ctrl := range a.modeWorkers {
-		if ctrl == nil {
-			continue
+func (a *App) Close(ctx context.Context) error {
+	a.closeOnce.Do(func() {
+		a.mu.Lock()
+		a.closed = true
+		log := a.loggerLocked()
+		for _, ctrl := range a.modeWorkers {
+			if ctrl == nil {
+				continue
+			}
+			if ctrl.probeCancel != nil {
+				ctrl.probeCancel()
+				ctrl.probeCancel = nil
+			}
+			if ctrl.stripCancel != nil {
+				ctrl.stripCancel()
+				ctrl.stripCancel = nil
+			}
+			if ctrl.proxyCancel != nil {
+				ctrl.proxyCancel()
+				ctrl.proxyCancel = nil
+			}
 		}
-		if ctrl.probeCancel != nil {
-			ctrl.probeCancel()
-			ctrl.probeCancel = nil
+		if a.dlCancel != nil {
+			a.dlCancel()
+			a.dlCancel = nil
 		}
-		if ctrl.stripCancel != nil {
-			ctrl.stripCancel()
-			ctrl.stripCancel = nil
+		if a.hwProbeCancel != nil {
+			a.hwProbeCancel()
+			a.hwProbeCancel = nil
 		}
-		if ctrl.proxyCancel != nil {
-			ctrl.proxyCancel()
-			ctrl.proxyCancel = nil
-		}
-	}
-	assetsDir := a.assetsDir
-	a.mu.Unlock()
+		assetsDir := a.assetsDir
+		a.mu.Unlock()
 
-	if a.queueMgr != nil {
-		a.queueMgr.CancelActive()
-	}
-	preview.CleanupAssets(assetsDir, "ff_")
+		log.Info("Live UI closing")
+		if a.queueMgr != nil {
+			a.queueMgr.CancelActive()
+		}
+
+		waitCtx := ctx
+		var cancel context.CancelFunc
+		if waitCtx == nil {
+			waitCtx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+		} else if _, hasDeadline := waitCtx.Deadline(); !hasDeadline {
+			waitCtx, cancel = context.WithTimeout(waitCtx, 2*time.Second)
+		}
+		if cancel != nil {
+			defer cancel()
+		}
+
+		done := make(chan struct{})
+		go func() {
+			a.workers.Wait()
+			if a.queueMgr != nil {
+				_ = a.queueMgr.Wait(waitCtx)
+			}
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-waitCtx.Done():
+			log.Warn("Live UI close timed out waiting for workers")
+		}
+
+		preview.CleanupAssets(assetsDir, "ff_")
+		log.Info("Live UI closed")
+	})
+	return nil
 }
 
 func (a *App) InvalidateBinaryCaches() {
@@ -441,20 +522,31 @@ func (a *App) InvalidateBinaryCaches() {
 	a.ffCache = cachedBin{}
 	a.fpCache = cachedBin{}
 	a.hwCache = cachedHWCaps{}
-	a.refreshHelpersLocked()
+	a.hwProbingPath = ""
+	a.refreshHelpersLocked(context.Background())
 	a.mu.Unlock()
 	a.syncQueueAndRender(true)
 }
 
 func (a *App) Event(ctx context.Context, ev pluginapi.UIEvent, session *pluginapi.UISession) error {
 	a.mu.Lock()
-	a.session = session
-	if session != nil && a.assetsDir == "" {
-		a.assetsDir = session.AssetsDir()
+	if a.closed {
+		a.mu.Unlock()
+		return nil
 	}
+	a.session = session
+	if session != nil {
+		if a.assetsDir == "" {
+			a.assetsDir = session.AssetsDir()
+		}
+		if a.queueMgr != nil {
+			a.queueMgr.SetLogger(session.Logger())
+		}
+	}
+	log := a.loggerLocked()
 	if ev.Node == "settings" && ev.Kind == pluginapi.UIEventChange {
 		a.reloadSettingsFromDiskLocked(true)
-		a.refreshHelpersLocked()
+		a.refreshHelpersLocked(ctx)
 		a.reconcileSessionsWithSettingsLocked(ctx)
 		tree := RenderTree(a.state)
 		a.mu.Unlock()
@@ -462,7 +554,7 @@ func (a *App) Event(ctx context.Context, ev pluginapi.UIEvent, session *pluginap
 		return nil
 	}
 	a.reloadSettingsFromDiskLocked(false)
-	a.refreshHelpersLocked()
+	a.refreshHelpersLocked(ctx)
 	s := &a.state
 	activeMode := normalizeMode(s.Mode)
 	ms := s.SessionFor(activeMode)
@@ -470,7 +562,32 @@ func (a *App) Event(ctx context.Context, ev pluginapi.UIEvent, session *pluginap
 	forceRender := true
 
 	if ev.Node == "btn_cancel_load" {
+		log.Info("media loading canceled", "mode", activeMode)
 		a.cancelLoadingLocked(activeMode)
+		tree := RenderTree(a.state)
+		a.mu.Unlock()
+		a.renderTree(tree, true)
+		return nil
+	}
+
+	if ev.Node == "need_ffmpeg_btn" {
+		a.startFFmpegDownloadLocked(ctx)
+		tree := RenderTree(a.state)
+		a.mu.Unlock()
+		a.renderTree(tree, true)
+		return nil
+	}
+
+	if ev.Node == "btn_cancel_ffmpeg_dl" {
+		if a.dlCancel != nil {
+			a.dlCancel()
+			a.dlCancel = nil
+		}
+		s.FFmpegDownloading = false
+		s.FFmpegDownloadPct = 0
+		s.FFmpegDownloadMsg = ""
+		s.StatusMsg = "FFmpeg download canceled."
+		log.Info("FFmpeg download canceled by user")
 		tree := RenderTree(a.state)
 		a.mu.Unlock()
 		a.renderTree(tree, true)
@@ -549,6 +666,7 @@ func (a *App) Event(ctx context.Context, ev pluginapi.UIEvent, session *pluginap
 	case "btn_pick_media", "stage_empty":
 		paths := parsePickedPaths(ev.Value)
 		if len(paths) > 0 {
+			log.Info("media selected", "mode", activeMode, "count", len(paths), "active", filepath.Base(paths[0]))
 			ms.InputFiles = paths
 			ms.ActiveFileIdx = 0
 			s.ErrorMsg = ""
@@ -561,6 +679,7 @@ func (a *App) Event(ctx context.Context, ev pluginapi.UIEvent, session *pluginap
 		if len(paths) > 0 {
 			hadNone := len(ms.InputFiles) == 0
 			ms.InputFiles = appendUniquePaths(ms.InputFiles, paths)
+			log.Info("media added", "mode", activeMode, "added", len(paths), "total", len(ms.InputFiles))
 			if hadNone {
 				ms.ActiveFileIdx = 0
 				a.mu.Unlock()
@@ -569,6 +688,7 @@ func (a *App) Event(ctx context.Context, ev pluginapi.UIEvent, session *pluginap
 			}
 		}
 	case "btn_clear_files":
+		log.Info("media cleared", "mode", activeMode)
 		a.clearSessionLocked(activeMode)
 		preview.CleanupAssets(a.assetsDir, "ff_"+activeMode+"_")
 
@@ -587,6 +707,11 @@ func (a *App) Event(ctx context.Context, ev pluginapi.UIEvent, session *pluginap
 			applyMediaTelemetry(ms, activeMode, ev.Value)
 			stateChanged := ms.IsPlaying != prevPlaying || ms.PlayEnded != prevEnded || ms.VideoReady != prevReady || ms.VideoErr != prevErr
 			if ms.VideoErr != "" && !ms.ProxyTried && s.HasFFmpeg && ms.Probe != nil {
+				log.Warn("native video player error; evaluating proxy fallback",
+					"mode", activeMode,
+					"policy", s.PreviewProxyPolicy,
+					"err", pluginapi.RedactString(ms.VideoErr),
+				)
 				switch s.PreviewProxyPolicy {
 				case ProxyPolicyAuto:
 					a.startProxyBuildLocked(ctx, activeMode, ctrl.probeSeq, ms.Probe)
@@ -939,19 +1064,27 @@ func (a *App) Event(ctx context.Context, ev pluginapi.UIEvent, session *pluginap
 		a.queueMgr.CancelActive()
 		return nil
 	case "btn_retry_failed":
+		a.mu.Unlock()
 		n := a.queueMgr.RetryFailed()
 		if n > 0 {
-			s.StatusMsg = fmt.Sprintf("Re-queued %d failed item(s)", n)
+			a.mu.Lock()
+			a.state.StatusMsg = fmt.Sprintf("Re-queued %d failed item(s)", n)
 			a.mu.Unlock()
 			a.startQueue(ctx)
-			return nil
 		}
+		return nil
 	case "btn_clear_done":
 		a.mu.Unlock()
 		a.queueMgr.ClearCompleted()
 		return nil
 
 	default:
+		if strings.HasPrefix(ev.Node, "q_remove_") {
+			id := strings.TrimPrefix(ev.Node, "q_remove_")
+			a.mu.Unlock()
+			a.queueMgr.Remove(id)
+			return nil
+		}
 		if switchFile := a.handleDynamicNodeLocked(ev); switchFile {
 			a.mu.Unlock()
 			a.probeActiveFile(ctx, activeMode)
@@ -972,6 +1105,7 @@ func (a *App) switchModeLocked(nextMode string) {
 	if next == cur {
 		return
 	}
+	a.loggerLocked().Debug("mode switched", "from", cur, "to", next)
 	prevSess := s.SessionFor(cur)
 	prevSess.IsPlaying = false
 	s.FullscreenOpen = false
@@ -1088,12 +1222,17 @@ func (a *App) handleDynamicNodeLocked(ev pluginapi.UIEvent) bool {
 		if idx, err := strconv.Atoi(strings.TrimPrefix(ev.Node, "file_remove_")); err == nil && idx >= 0 && idx < len(ms.InputFiles) {
 			wasActive := idx == ms.ActiveFileIdx
 			ms.InputFiles = append(ms.InputFiles[:idx], ms.InputFiles[idx+1:]...)
+			if len(ms.InputFiles) < 2 && s.Opts.ConcatMode == "concat_files" {
+				s.Opts.ConcatMode = "single"
+			}
 			if len(ms.InputFiles) == 0 {
 				a.clearSessionLocked(activeMode)
 				preview.CleanupAssets(a.assetsDir, "ff_"+activeMode+"_")
 				return false
 			}
-			if ms.ActiveFileIdx >= len(ms.InputFiles) {
+			if idx < ms.ActiveFileIdx {
+				ms.ActiveFileIdx--
+			} else if ms.ActiveFileIdx >= len(ms.InputFiles) {
 				ms.ActiveFileIdx = len(ms.InputFiles) - 1
 			}
 			return wasActive
@@ -1119,9 +1258,6 @@ func (a *App) handleDynamicNodeLocked(ev pluginapi.UIEvent) bool {
 			}
 		}
 		ms.Clips = filtered
-	case strings.HasPrefix(ev.Node, "q_remove_"):
-		id := strings.TrimPrefix(ev.Node, "q_remove_")
-		a.queueMgr.Remove(id)
 	}
 	return false
 }
@@ -1262,17 +1398,24 @@ func (a *App) nudgeEndLocked(delta float64) {
 	a.seekToLocked(ne)
 }
 
-func (a *App) applySettingsLocked(settings map[string]string) {
+func (a *App) applySettingsLocked(settings map[string]string, isInitial bool) {
+	prev := a.state.Settings
 	a.state.Settings = settings
-	outDir := expandHome(settings["output_dir"])
-	if outDir == "" {
-		outDir = expandHome("~/Downloads")
+	if isInitial || settings["output_dir"] != prev["output_dir"] || strings.TrimSpace(a.state.OutputDir) == "" {
+		outDir := expandHome(settings["output_dir"])
+		if outDir == "" {
+			outDir = expandHome("~/Downloads")
+		}
+		a.state.OutputDir = outDir
 	}
-	a.state.OutputDir = outDir
 	if c := strings.TrimSpace(settings["default_container"]); c != "" {
-		a.state.Opts.Container = c
-		if engine.IsAudioOnlyContainer(c) {
-			a.state.ConvertMediaKind = "audio"
+		if isInitial || c != strings.TrimSpace(prev["default_container"]) {
+			a.state.Opts.Container = c
+			if engine.IsAudioOnlyContainer(c) {
+				a.state.ConvertMediaKind = "audio"
+			} else {
+				a.state.ConvertMediaKind = "video"
+			}
 		}
 	}
 	a.state.Opts.Overwrite = settings["overwrite_policy"] == "overwrite"
@@ -1284,45 +1427,80 @@ func (a *App) applySettingsLocked(settings map[string]string) {
 }
 
 func (a *App) reloadSettingsFromDiskLocked(force bool) bool {
-	if a.settingsFile == "" {
-		return false
-	}
-	info, err := os.Stat(a.settingsFile)
-	if err != nil {
-		return false
-	}
-	if !force && !a.settingsModTime.IsZero() && info.ModTime().Equal(a.settingsModTime) {
-		return false
-	}
-	data, err := os.ReadFile(a.settingsFile)
-	if err != nil {
-		return false
-	}
-	var loaded map[string]any
-	if err := json.Unmarshal(data, &loaded); err != nil {
-		return false
-	}
-	merged := make(map[string]string, len(a.state.Settings)+len(loaded))
+	merged := make(map[string]string, len(a.state.Settings)+8)
 	for k, v := range a.state.Settings {
 		merged[k] = v
 	}
-	for k, v := range loaded {
-		switch tv := v.(type) {
-		case string:
-			merged[k] = tv
-		case bool:
-			merged[k] = strconv.FormatBool(tv)
+
+	changed := false
+	if a.settingsFile != "" {
+		if info, err := os.Stat(a.settingsFile); err == nil {
+			if force || a.settingsModTime.IsZero() || !info.ModTime().Equal(a.settingsModTime) {
+				if data, rerr := os.ReadFile(a.settingsFile); rerr == nil {
+					var loaded map[string]any
+					if json.Unmarshal(data, &loaded) == nil {
+						for k, v := range loaded {
+							switch tv := v.(type) {
+							case string:
+								merged[k] = tv
+							case bool:
+								merged[k] = strconv.FormatBool(tv)
+							}
+						}
+						a.settingsModTime = info.ModTime()
+						changed = true
+					}
+				}
+			}
 		}
 	}
-	if merged["ffmpeg_path"] != a.state.Settings["ffmpeg_path"] {
+
+	if a.appSettingsFile != "" {
+		if info, err := os.Stat(a.appSettingsFile); err == nil {
+			if force || a.appSettingsModTime.IsZero() || !info.ModTime().Equal(a.appSettingsModTime) {
+				if data, rerr := os.ReadFile(a.appSettingsFile); rerr == nil {
+					var appLoaded map[string]any
+					if json.Unmarshal(data, &appLoaded) == nil {
+						if lvl, ok := appLoaded[pluginapi.SettingLogLevel].(string); ok && strings.TrimSpace(lvl) != "" {
+							merged[pluginapi.SettingLogLevel] = strings.TrimSpace(lvl)
+						}
+						if stDir, ok := appLoaded[pluginapi.SettingSharedToolsDir].(string); ok {
+							merged[pluginapi.SettingSharedToolsDir] = strings.TrimSpace(stDir)
+						}
+						a.appSettingsModTime = info.ModTime()
+						changed = true
+					}
+				}
+			}
+		}
+	}
+
+	if !changed {
+		return false
+	}
+
+	if merged["ffmpeg_path"] != a.state.Settings["ffmpeg_path"] ||
+		merged[pluginapi.SettingSharedToolsDir] != a.state.Settings[pluginapi.SettingSharedToolsDir] {
 		a.ffCache = cachedBin{}
 		a.hwCache = cachedHWCaps{}
+		a.hwProbingPath = ""
 	}
-	if merged["ffprobe_path"] != a.state.Settings["ffprobe_path"] {
+	if merged["ffprobe_path"] != a.state.Settings["ffprobe_path"] ||
+		merged[pluginapi.SettingSharedToolsDir] != a.state.Settings[pluginapi.SettingSharedToolsDir] {
 		a.fpCache = cachedBin{}
 	}
-	a.settingsModTime = info.ModTime()
-	a.applySettingsLocked(merged)
+	if lvl := merged[pluginapi.SettingLogLevel]; lvl != "" && a.session != nil {
+		a.session.SetLogLevel(lvl)
+	}
+	a.applySettingsLocked(merged, false)
+	a.loggerLocked().Info("settings reloaded",
+		"video_preview", a.state.VideoPreviewMode,
+		"filmstrip", a.state.TimelineFilmstrip,
+		"proxy_policy", a.state.PreviewProxyPolicy,
+		"hw_accel", a.state.HWAccelMode,
+		"hw_backend", a.state.HWBackend,
+		"log_level", merged[pluginapi.SettingLogLevel],
+	)
 	return true
 }
 
@@ -1384,7 +1562,7 @@ func (a *App) reconcileSessionsWithSettingsLocked(ctx context.Context) {
 	}
 }
 
-func (a *App) refreshHelpersLocked() {
+func (a *App) refreshHelpersLocked(ctx context.Context) {
 	now := time.Now()
 	if a.ffCache.checkedAt.IsZero() || now.Sub(a.ffCache.checkedAt) > binaryCacheTTL {
 		p, err := engine.ResolveFFmpeg(a.state.Settings["ffmpeg_path"], a.dataDir, a.state.Settings)
@@ -1399,18 +1577,150 @@ func (a *App) refreshHelpersLocked() {
 	a.state.HasFFprobe = a.fpCache.err == nil
 	a.state.FFprobePath = a.fpCache.path
 	if a.state.HasFFmpeg {
-		if !a.hwCache.checked || a.hwCache.ffPath != a.state.FFmpegPath {
-			a.hwCache = cachedHWCaps{
-				ffPath:  a.state.FFmpegPath,
-				caps:    engine.ProbeHWCapabilities(context.Background(), a.state.FFmpegPath),
-				checked: true,
-			}
+		if a.hwCache.checked && a.hwCache.ffPath == a.state.FFmpegPath {
+			a.state.HWCaps = a.hwCache.caps
+		} else {
+			a.state.HWCaps = engine.HWCapabilities{}
+			a.startHWProbeLocked(ctx, a.state.FFmpegPath)
 		}
-		a.state.HWCaps = a.hwCache.caps
 	} else {
 		a.state.HWCaps = engine.HWCapabilities{}
+		a.hwProbingPath = ""
 	}
 	a.state.HWPlan = engine.ResolveHWPlan(a.state.HWAccelMode, a.state.HWBackend, a.state.HWCaps, runtime.GOOS)
+}
+
+func (a *App) startHWProbeLocked(parentCtx context.Context, ffPath string) {
+	if a.closed || strings.TrimSpace(ffPath) == "" || a.hwProbingPath == ffPath {
+		return
+	}
+	if a.hwProbeCancel != nil {
+		a.hwProbeCancel()
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	hctx, cancel := context.WithCancel(pluginapi.WithLogger(parentCtx, a.loggerLocked()))
+	a.hwProbeCancel = cancel
+	a.hwProbingPath = ffPath
+
+	a.workers.Add(1)
+	go func() {
+		defer a.workers.Done()
+		defer cancel()
+		caps := engine.ProbeHWCapabilities(hctx, ffPath)
+		if hctx.Err() != nil {
+			return
+		}
+		a.mu.Lock()
+		if a.closed || a.state.FFmpegPath != ffPath {
+			a.mu.Unlock()
+			return
+		}
+		a.hwCache = cachedHWCaps{
+			ffPath:  ffPath,
+			caps:    caps,
+			checked: true,
+		}
+		a.hwProbingPath = ""
+		a.state.HWCaps = caps
+		a.state.HWPlan = engine.ResolveHWPlan(a.state.HWAccelMode, a.state.HWBackend, caps, runtime.GOOS)
+		a.loggerLocked().Info("hardware plan resolved", "summary", a.state.HWPlan.SummaryLabel)
+		tree := RenderTree(a.state)
+		a.mu.Unlock()
+		a.renderTree(tree, true)
+	}()
+}
+
+func (a *App) startFFmpegDownloadLocked(parentCtx context.Context) {
+	if a.closed || a.state.FFmpegDownloading {
+		return
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	var targetDir string
+	if a.session != nil {
+		targetDir = a.session.SharedToolsDir()
+	}
+	if strings.TrimSpace(targetDir) == "" {
+		targetDir = strings.TrimSpace(a.state.Settings[pluginapi.SettingSharedToolsDir])
+	}
+	if strings.TrimSpace(targetDir) == "" && a.dataDir != "" {
+		targetDir = filepath.Join(a.dataDir, "bin")
+	}
+	if strings.TrimSpace(targetDir) == "" {
+		a.state.ErrorMsg = "Unable to determine a directory to install ffmpeg."
+		return
+	}
+	if a.dlCancel != nil {
+		a.dlCancel()
+	}
+	dctx, cancel := context.WithCancel(pluginapi.WithLogger(parentCtx, a.loggerLocked()))
+	a.dlCancel = cancel
+	a.state.FFmpegDownloading = true
+	a.state.FFmpegDownloadPct = 5
+	a.state.FFmpegDownloadMsg = "Downloading ffmpeg…"
+	a.state.ErrorMsg = ""
+	a.loggerLocked().Info("FFmpeg download started from banner", "target_dir", filepath.Base(targetDir))
+
+	a.workers.Add(1)
+	go func() {
+		defer a.workers.Done()
+		defer cancel()
+		var lastPush time.Time
+		dest, err := engine.EnsureFFmpegInDir(dctx, targetDir, func(done, total int64) {
+			pct := 50.0
+			if total > 0 {
+				pct = (float64(done) / float64(total)) * 100
+			}
+			now := time.Now()
+			if !lastPush.IsZero() && now.Sub(lastPush) < 250*time.Millisecond {
+				return
+			}
+			lastPush = now
+			a.mu.Lock()
+			if !a.state.FFmpegDownloading || a.closed {
+				a.mu.Unlock()
+				return
+			}
+			a.state.FFmpegDownloadPct = pct
+			a.state.FFmpegDownloadMsg = fmt.Sprintf("Downloading ffmpeg %.0f%%…", pct)
+			t := RenderTree(a.state)
+			a.mu.Unlock()
+			a.renderTree(t, false)
+		})
+
+		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			return
+		}
+		a.state.FFmpegDownloading = false
+		a.state.FFmpegDownloadPct = 0
+		a.state.FFmpegDownloadMsg = ""
+		if err != nil {
+			if dctx.Err() != nil {
+				a.state.StatusMsg = "FFmpeg download canceled."
+			} else {
+				a.loggerLocked().Error("FFmpeg banner download failed", "err", pluginapi.RedactString(err.Error()))
+				a.state.ErrorMsg = "FFmpeg download failed: " + err.Error()
+			}
+			t := RenderTree(a.state)
+			a.mu.Unlock()
+			a.renderTree(t, true)
+			return
+		}
+		a.loggerLocked().Info("FFmpeg installed from banner", "dest", filepath.Base(dest))
+		a.ffCache = cachedBin{}
+		a.hwCache = cachedHWCaps{}
+		a.hwProbingPath = ""
+		a.refreshHelpersLocked(parentCtx)
+		a.state.StatusMsg = "Installed ffmpeg: " + filepath.Base(dest)
+		t := RenderTree(a.state)
+		a.mu.Unlock()
+		a.renderTree(t, true)
+	}()
 }
 
 func (a *App) updateLoadingStageLocked(mode string) {
@@ -1490,7 +1800,7 @@ func (a *App) probeActiveFile(parentCtx context.Context, mode string) {
 		ctrl.proxyCancel()
 		ctrl.proxyCancel = nil
 	}
-	pctx, cancel := context.WithCancel(parentCtx)
+	pctx, cancel := context.WithCancel(pluginapi.WithLogger(parentCtx, a.loggerLocked()))
 	ctrl.probeCancel = cancel
 	ctrl.probeSeq++
 	seq := ctrl.probeSeq
@@ -1529,7 +1839,9 @@ func (a *App) probeActiveFile(parentCtx context.Context, mode string) {
 	a.mu.Unlock()
 	a.renderTree(tree, true)
 
+	a.workers.Add(1)
 	go func() {
+		defer a.workers.Done()
 		defer cancel()
 		probe, err := engine.ProbeMedia(pctx, fpBin, ffBin, filePath)
 		if pctx.Err() != nil {
@@ -1539,7 +1851,7 @@ func (a *App) probeActiveFile(parentCtx context.Context, mode string) {
 			a.mu.Lock()
 			curCtrl := a.workerCtrlLocked(m)
 			curMS := a.state.SessionFor(m)
-			if seq == curCtrl.probeSeq {
+			if seq == curCtrl.probeSeq && !a.closed {
 				curMS.ProbeLoading = false
 				curMS.FilmstripLoading = false
 				curMS.ProxyLoading = false
@@ -1555,13 +1867,13 @@ func (a *App) probeActiveFile(parentCtx context.Context, mode string) {
 			return
 		}
 
-		preview.CleanupAssets(assetsDir, "ff_"+m+"_")
 		a.mu.Lock()
 		curCtrl := a.workerCtrlLocked(m)
-		if seq != curCtrl.probeSeq {
+		if seq != curCtrl.probeSeq || a.closed {
 			a.mu.Unlock()
 			return
 		}
+		preview.CleanupAssets(assetsDir, "ff_"+m+"_")
 		curMS := a.state.SessionFor(m)
 		curMS.ProbeLoading = false
 		curMS.Probe = probe
@@ -1570,6 +1882,12 @@ func (a *App) probeActiveFile(parentCtx context.Context, mode string) {
 		curMS.StartText = FormatTimestamp(0)
 		curMS.EndText = FormatTimestamp(probe.DurationSec)
 		curMS.Clips = nil
+		if a.state.Opts.AudioTrackIdx >= len(probe.AudioStreams) {
+			a.state.Opts.AudioTrackIdx = -1
+		}
+		if len(curMS.InputFiles) < 2 && a.state.Opts.ConcatMode == "concat_files" {
+			a.state.Opts.ConcatMode = "single"
+		}
 		a.state.StatusMsg = ""
 		a.updateLoadingStageLocked(m)
 
@@ -1595,7 +1913,7 @@ func (a *App) startFilmstripBuildLocked(parentCtx context.Context, mode string, 
 	if ctrl.stripCancel != nil {
 		ctrl.stripCancel()
 	}
-	sctx, cancel := context.WithCancel(parentCtx)
+	sctx, cancel := context.WithCancel(pluginapi.WithLogger(parentCtx, a.loggerLocked()))
 	ctrl.stripCancel = cancel
 	a.state.AssetRev++
 	rev := a.state.AssetRev
@@ -1611,7 +1929,9 @@ func (a *App) startFilmstripBuildLocked(parentCtx context.Context, mode string, 
 	tileW := maxInt(80, int(math.Round(float64(trackW)/float64(numTiles))))
 	const tileH = 54
 
+	a.workers.Add(1)
 	go func() {
+		defer a.workers.Done()
 		defer cancel()
 		sName := fmt.Sprintf("ff_%s_strip_%d.jpg", m, rev)
 		var stripAsset string
@@ -1623,7 +1943,7 @@ func (a *App) startFilmstripBuildLocked(parentCtx context.Context, mode string, 
 		}
 		a.mu.Lock()
 		c2 := a.workerCtrlLocked(m)
-		if seq != c2.probeSeq {
+		if seq != c2.probeSeq || a.closed {
 			a.mu.Unlock()
 			return
 		}
@@ -1699,7 +2019,7 @@ func (a *App) startProxyBuildLocked(parentCtx context.Context, mode string, seq 
 	if ctrl.proxyCancel != nil {
 		ctrl.proxyCancel()
 	}
-	xctx, cancel := context.WithCancel(parentCtx)
+	xctx, cancel := context.WithCancel(pluginapi.WithLogger(parentCtx, a.loggerLocked()))
 	ctrl.proxyCancel = cancel
 	a.state.AssetRev++
 	rev := a.state.AssetRev
@@ -1722,7 +2042,9 @@ func (a *App) startProxyBuildLocked(parentCtx context.Context, mode string, seq 
 	assetsDir := a.assetsDir
 	filePath := probe.Path
 
+	a.workers.Add(1)
 	go func() {
+		defer a.workers.Done()
 		defer cancel()
 		proxyExt := ".mp4"
 		if !probe.HasVideo() {
@@ -1735,7 +2057,7 @@ func (a *App) startProxyBuildLocked(parentCtx context.Context, mode string, seq 
 		}
 		a.mu.Lock()
 		c2 := a.workerCtrlLocked(m)
-		if seq != c2.probeSeq {
+		if seq != c2.probeSeq || a.closed {
 			a.mu.Unlock()
 			return
 		}
@@ -1800,7 +2122,7 @@ func (a *App) splitChaptersLocked() {
 func (a *App) saveHDFrameAsync(ctx context.Context, mode string, sec float64, tag string) {
 	a.mu.Lock()
 	ms := a.state.SessionFor(mode)
-	if !a.state.HasFFmpeg || ms.Probe == nil {
+	if !a.state.HasFFmpeg || ms.Probe == nil || !ms.Probe.HasVideo() {
 		a.state.ErrorMsg = "FFmpeg and a loaded video are required for HD snapshots."
 		t := RenderTree(a.state)
 		a.mu.Unlock()
@@ -1813,16 +2135,29 @@ func (a *App) saveHDFrameAsync(ctx context.Context, mode string, sec float64, ta
 	if outDir == "" {
 		outDir = expandHome("~/Downloads")
 	}
+	overwrite := a.state.Opts.Overwrite
+	sctx := pluginapi.WithLogger(ctx, a.loggerLocked())
 	a.state.StatusMsg = "Capturing HD frame..."
 	t := RenderTree(a.state)
 	a.mu.Unlock()
 	a.renderTree(t, true)
 
+	a.workers.Add(1)
 	go func() {
-		name := fmt.Sprintf("frame_%s_%ds.png", tag, int(sec))
+		defer a.workers.Done()
+		base := strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
+		name := fmt.Sprintf("%s_%s_%ds.png", base, tag, int(sec))
 		outPath := filepath.Join(outDir, name)
-		err := preview.SaveHDFrame(ctx, ffBin, filePath, sec, outPath)
+		if !overwrite {
+			outPath = engine.UniqueOutputPath(outPath)
+			name = filepath.Base(outPath)
+		}
+		err := preview.SaveHDFrame(sctx, ffBin, filePath, sec, outPath)
 		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			return
+		}
 		if err != nil {
 			a.state.ErrorMsg = "HD frame capture failed: " + err.Error()
 			a.state.StatusMsg = ""
@@ -1870,14 +2205,23 @@ func (a *App) enqueueCurrent(ctx context.Context, startNow bool) {
 func (a *App) startQueue(ctx context.Context) {
 	a.mu.Lock()
 	ffBin := a.state.FFmpegPath
-	overwrite := a.state.Opts.Overwrite
+	hasFF := a.state.HasFFmpeg
+	log := a.loggerLocked()
+	if !hasFF || strings.TrimSpace(ffBin) == "" {
+		a.state.ErrorMsg = "FFmpeg executable is missing — download or configure ffmpeg before starting the queue."
+		t := RenderTree(a.state)
+		a.mu.Unlock()
+		a.renderTree(t, true)
+		return
+	}
 	a.mu.Unlock()
 
-	a.queueMgr.Start(ctx, 1, func(jobCtx context.Context, item queue.Item, onProg func(pluginapi.Progress)) (pluginapi.RunResult, error) {
+	jctx := pluginapi.WithLogger(ctx, log)
+	a.queueMgr.Start(jctx, 1, func(jobCtx context.Context, item queue.Item, onProg func(pluginapi.Progress)) (pluginapi.RunResult, error) {
 		job := engine.Job{
 			FFmpegPath: ffBin,
 			Plan:       item.Plan,
-			Overwrite:  overwrite,
+			Overwrite:  item.Spec.Opts.Overwrite,
 		}
 		return job.Run(jobCtx, func(p pluginapi.Progress) {
 			p.JobID = item.ID
@@ -1888,16 +2232,46 @@ func (a *App) startQueue(ctx context.Context) {
 
 func (a *App) syncQueueAndRender(force bool) {
 	items, running := a.queueMgr.Snapshot()
+	a.renderMu.Lock()
+	defer a.renderMu.Unlock()
 	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
+	}
+	sess := a.session
+	if sess == nil {
+		a.state.QueueItems = items
+		a.state.QueueRunning = running
+		a.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	if !force && now.Sub(a.lastRender) < renderMinGap {
+		a.state.QueueItems = items
+		a.state.QueueRunning = running
+		a.mu.Unlock()
+		return
+	}
+	a.lastRender = now
 	a.state.QueueItems = items
 	a.state.QueueRunning = running
 	tree := RenderTree(a.state)
+	log := a.loggerLocked()
 	a.mu.Unlock()
-	a.renderTree(tree, force)
+	if err := sess.Render(tree); err != nil {
+		log.Error("live UI render failed", "err", pluginapi.RedactString(err.Error()))
+	}
 }
 
 func (a *App) renderTree(tree pluginapi.UITree, force bool) {
+	a.renderMu.Lock()
+	defer a.renderMu.Unlock()
 	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
+	}
 	sess := a.session
 	if sess == nil {
 		a.mu.Unlock()
@@ -1909,8 +2283,11 @@ func (a *App) renderTree(tree pluginapi.UITree, force bool) {
 		return
 	}
 	a.lastRender = now
+	log := a.loggerLocked()
 	a.mu.Unlock()
-	_ = sess.Render(tree)
+	if err := sess.Render(tree); err != nil {
+		log.Error("live UI render failed", "err", pluginapi.RedactString(err.Error()))
+	}
 }
 
 func applyMediaTelemetry(ms *ModeSession, mode, raw string) {

@@ -22,10 +22,10 @@ func RenderTree(s State) pluginapi.UITree {
 
 	if !s.HasFFmpeg {
 		rootChildren = append(rootChildren, renderNeedBanner(
+			s,
 			"need_ffmpeg",
 			"FFmpeg not found — required for probing, preview proxies, trimming, converting, and snapshots.",
 			"Download FFmpeg",
-			"ffmpeg_path",
 		))
 	}
 
@@ -177,7 +177,7 @@ func renderTopBar(s State, ms ModeSession) pluginapi.UINode {
 		Children: titleKids,
 	}
 
-	hasInput := len(ms.InputFiles) > 0 && s.HasFFmpeg
+	canExport := s.HasFFmpeg && ms.Probe != nil && (s.Mode != engine.ModeFrames || ms.Probe.HasVideo())
 	toggleIcon := "collapse-right"
 	if s.RailCollapsed {
 		toggleIcon = "collapse-left"
@@ -211,7 +211,7 @@ func renderTopBar(s State, ms ModeSession) pluginapi.UINode {
 				Height:   30,
 				PaddingX: 10,
 				PaddingY: 4,
-				Disabled: !hasInput,
+				Disabled: !canExport,
 			}),
 		},
 		{
@@ -223,7 +223,7 @@ func renderTopBar(s State, ms ModeSession) pluginapi.UINode {
 				Height:   30,
 				PaddingX: 12,
 				PaddingY: 4,
-				Disabled: !hasInput,
+				Disabled: !canExport,
 			}),
 		},
 	}
@@ -362,21 +362,36 @@ func renderLoadingModal(ms ModeSession) pluginapi.UINode {
 	}
 }
 
-func renderNeedBanner(id, msg, btnLabel, settingKey string) pluginapi.UINode {
-	return pluginapi.UINode{
-		ID:   id,
-		Kind: pluginapi.UINodeRow,
-		Props: mustProps(pluginapi.UIContainerProps{
-			Surface:     "field_support",
-			BorderSides: [4]int{0, 0, 2, 0},
-			BorderToken: "ink",
-			PaddingH:    14,
-			PaddingV:    8,
-			Gap:         12,
-			Align:       "center",
-			Justify:     "between",
-		}),
-		Children: []pluginapi.UINode{
+func renderNeedBanner(s State, id, msg, btnLabel string) pluginapi.UINode {
+	var children []pluginapi.UINode
+	if s.FFmpegDownloading {
+		pct := s.FFmpegDownloadPct
+		if pct < 0 {
+			pct = 0
+		} else if pct > 100 {
+			pct = 100
+		}
+		children = []pluginapi.UINode{
+			{
+				ID:   id + "_prog",
+				Kind: pluginapi.UINodeProgress,
+				Props: mustProps(pluginapi.UIProgressProps{
+					Done:  pct,
+					Total: 100,
+					Label: nonEmptyStr(s.FFmpegDownloadMsg, "Downloading ffmpeg…"),
+				}),
+			},
+			{
+				ID:   "btn_cancel_ffmpeg_dl",
+				Kind: pluginapi.UINodeButton,
+				Props: mustProps(pluginapi.UIButtonProps{
+					Label:   "Cancel",
+					Variant: "secondary",
+				}),
+			},
+		}
+	} else {
+		children = []pluginapi.UINode{
 			{
 				ID:   id + "_txt",
 				Kind: pluginapi.UINodeText,
@@ -390,28 +405,49 @@ func renderNeedBanner(id, msg, btnLabel, settingKey string) pluginapi.UINode {
 				ID:   id + "_btn",
 				Kind: pluginapi.UINodeButton,
 				Props: mustProps(pluginapi.UIButtonProps{
-					Label:          btnLabel,
-					Variant:        "primary",
-					HostAction:     "run_app_setting_action",
-					HostSettingKey: settingKey,
+					Label:   btnLabel,
+					Variant: "primary",
 				}),
 			},
-		},
-	}
-}
-
-func renderBanner(id, msg, surface string) pluginapi.UINode {
-	variant := "body"
-	if surface == "danger" {
-		variant = "on_field"
+		}
 	}
 	return pluginapi.UINode{
 		ID:   id,
 		Kind: pluginapi.UINodeRow,
 		Props: mustProps(pluginapi.UIContainerProps{
-			Surface:     surface,
+			Surface:     "field_support",
 			BorderSides: [4]int{0, 0, 2, 0},
 			BorderToken: "ink",
+			PaddingH:    14,
+			PaddingV:    8,
+			Gap:         12,
+			Align:       "center",
+			Justify:     "between",
+		}),
+		Children: children,
+	}
+}
+
+func renderBanner(id, msg, surface string) pluginapi.UINode {
+	bg := surface
+	borderSides := [4]int{0, 0, 2, 0}
+	borderTok := "ink"
+	displayMsg := msg
+	if surface == "danger" {
+		bg = "paper"
+		borderSides = [4]int{0, 0, 2, 4}
+		borderTok = "danger"
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(displayMsg)), "error") {
+			displayMsg = "Error: " + displayMsg
+		}
+	}
+	return pluginapi.UINode{
+		ID:   id,
+		Kind: pluginapi.UINodeRow,
+		Props: mustProps(pluginapi.UIContainerProps{
+			Surface:     bg,
+			BorderSides: borderSides,
+			BorderToken: borderTok,
 			PaddingH:    14,
 			PaddingV:    6,
 		}),
@@ -420,8 +456,8 @@ func renderBanner(id, msg, surface string) pluginapi.UINode {
 				ID:   id + "_txt",
 				Kind: pluginapi.UINodeText,
 				Props: mustProps(pluginapi.UITextProps{
-					Text:    msg,
-					Variant: variant,
+					Text:    displayMsg,
+					Variant: "body",
 				}),
 			},
 		},
@@ -550,7 +586,7 @@ func renderPreviewDeferredCard(s State, ms ModeSession, w int) pluginapi.UINode 
 					Label:    "Load Video Preview",
 					Icon:     "play",
 					Variant:  "primary",
-					Disabled: !s.HasFFmpeg && ms.Probe == nil,
+					Disabled: ms.Probe == nil,
 				}),
 			},
 		},
@@ -730,6 +766,7 @@ func renderMonitorStage(s State, ms ModeSession) pluginapi.UINode {
 		}
 	}
 
+	cardW := stageCardWidth(s, stacked)
 	p := ms.Probe
 	if !p.HasVideo() {
 		return pluginapi.UINode{
@@ -743,11 +780,9 @@ func renderMonitorStage(s State, ms ModeSession) pluginapi.UINode {
 				Align:      "center",
 				Justify:    "center",
 			}),
-			Children: []pluginapi.UINode{renderAudioMonitorCard(s, ms, 420)},
+			Children: []pluginapi.UINode{renderAudioMonitorCard(s, ms, cardW)},
 		}
 	}
-
-	cardW := stageCardWidth(s, stacked)
 	var stageChild pluginapi.UINode
 	pad := 0
 	var align, justify string
@@ -1495,13 +1530,19 @@ func renderConvertInspector(s State, ms ModeSession) []pluginapi.UINode {
 			}
 		}
 
-		nodes = append(nodes,
-			pluginapi.UINode{
+		cLower := strings.ToLower(strings.TrimSpace(s.Opts.Container))
+		fixedAudioCodec := cLower == "mp3" || cLower == "flac" || cLower == "wav" || cLower == "opus"
+		isCopyAll := mediaKind == "video" && s.Opts.VideoCodec == "copy"
+		effACodec := nonEmptyStr(s.Opts.AudioCodec, "aac")
+		losslessAudio := cLower == "flac" || cLower == "wav" || effACodec == "flac" || effACodec == "copy"
+
+		if !fixedAudioCodec && !isCopyAll {
+			nodes = append(nodes, pluginapi.UINode{
 				ID:   "conv_acodec",
 				Kind: pluginapi.UINodeSelect,
 				Props: mustProps(pluginapi.UISelectProps{
 					Label: "Audio Codec",
-					Value: nonEmptyStr(s.Opts.AudioCodec, "aac"),
+					Value: effACodec,
 					Style: "dropdown",
 					Options: []pluginapi.SurfaceOption{
 						{Label: "AAC (Standard)", Value: "aac"},
@@ -1511,8 +1552,10 @@ func renderConvertInspector(s State, ms ModeSession) []pluginapi.UINode {
 						{Label: "Stream Copy", Value: "copy"},
 					},
 				}),
-			},
-			pluginapi.UINode{
+			})
+		}
+		if !losslessAudio && !isCopyAll {
+			nodes = append(nodes, pluginapi.UINode{
 				ID:   "conv_abitrate",
 				Kind: pluginapi.UINodeSelect,
 				Props: mustProps(pluginapi.UISelectProps{
@@ -1526,8 +1569,8 @@ func renderConvertInspector(s State, ms ModeSession) []pluginapi.UINode {
 						{Label: "320 kbps (Studio)", Value: "320"},
 					},
 				}),
-			},
-		)
+			})
+		}
 
 	case "quality":
 		audioOnly := engine.IsAudioOnlyContainer(s.Opts.Container)
@@ -1738,27 +1781,34 @@ func renderOutputSection(s State, ms ModeSession) []pluginapi.UINode {
 	})
 	if s.ShowCmdPreview && ms.Probe != nil {
 		if spec, err := s.buildCurrentJobSpec(); err == nil {
+			cmdText := ""
+			cmdVariant := "body"
 			if plan, perr := engine.BuildCommandPlan(spec, ms.Probe); perr == nil {
-				nodes = append(nodes, pluginapi.UINode{
-					ID:   "cmd_preview_box",
-					Kind: pluginapi.UINodeColumn,
-					Props: mustProps(pluginapi.UIContainerProps{
-						Surface: "ground",
-						Border:  true,
-						Padding: 8,
-					}),
-					Children: []pluginapi.UINode{
-						{
-							ID:   "cmd_preview_txt",
-							Kind: pluginapi.UINodeText,
-							Props: mustProps(pluginapi.UITextProps{
-								Text:     engine.FormatCommandPreview(s.FFmpegPath, plan),
-								FontSize: 12,
-							}),
-						},
-					},
-				})
+				cmdText = engine.FormatCommandPreview(s.FFmpegPath, plan)
+			} else {
+				cmdText = perr.Error()
+				cmdVariant = "danger"
 			}
+			nodes = append(nodes, pluginapi.UINode{
+				ID:   "cmd_preview_box",
+				Kind: pluginapi.UINodeColumn,
+				Props: mustProps(pluginapi.UIContainerProps{
+					Surface: "ground",
+					Border:  true,
+					Padding: 8,
+				}),
+				Children: []pluginapi.UINode{
+					{
+						ID:   "cmd_preview_txt",
+						Kind: pluginapi.UINodeText,
+						Props: mustProps(pluginapi.UITextProps{
+							Text:     cmdText,
+							Variant:  cmdVariant,
+							FontSize: 12,
+						}),
+					},
+				},
+			})
 		}
 	}
 	return nodes
@@ -1987,7 +2037,7 @@ func renderFramesInspector(s State, ms ModeSession) []pluginapi.UINode {
 				Kind: pluginapi.UINodeSelect,
 				Props: mustProps(pluginapi.UISelectProps{
 					Label: "Capture Interval",
-					Value: fmt.Sprintf("%.0f", maxFloat(s.Opts.FrameIntervalSec, 2)),
+					Value: fmt.Sprintf("%.0f", clampFloatDefault(s.Opts.FrameIntervalSec, 2)),
 					Style: "dropdown",
 					Options: []pluginapi.SurfaceOption{
 						{Label: "Every 1 second", Value: "1"},
@@ -2064,6 +2114,19 @@ func renderFramesInspector(s State, ms ModeSession) []pluginapi.UINode {
 }
 
 func renderQueuePanel(s State) pluginapi.UINode {
+	hasRetryable := false
+	hasClearable := false
+	for _, it := range s.QueueItems {
+		switch it.Status {
+		case queue.StatusFailed:
+			hasRetryable = true
+		case queue.StatusCanceled:
+			hasRetryable = true
+			hasClearable = true
+		case queue.StatusDone:
+			hasClearable = true
+		}
+	}
 	controls := pluginapi.UINode{
 		ID:   "q_controls",
 		Kind: pluginapi.UINodeRow,
@@ -2094,16 +2157,18 @@ func renderQueuePanel(s State) pluginapi.UINode {
 				ID:   "btn_retry_failed",
 				Kind: pluginapi.UINodeButton,
 				Props: mustProps(pluginapi.UIButtonProps{
-					Label:   "Retry Failed",
-					Variant: "secondary",
+					Label:    "Retry Failed",
+					Variant:  "secondary",
+					Disabled: !hasRetryable,
 				}),
 			},
 			{
 				ID:   "btn_clear_done",
 				Kind: pluginapi.UINodeButton,
 				Props: mustProps(pluginapi.UIButtonProps{
-					Label:   "Clear Done",
-					Variant: "ghost",
+					Label:    "Clear Done",
+					Variant:  "ghost",
+					Disabled: !hasClearable,
 				}),
 			},
 		},
@@ -2417,6 +2482,7 @@ func renderDeckToolsGroup(s State, ms ModeSession, includeLoop, includeHideBtn b
 					Height:   28,
 					PaddingX: 8,
 					PaddingY: 3,
+					Disabled: disabled,
 					Tooltip:  "Toggle Video Fill / Fit on canvas",
 				}),
 			},
@@ -2443,6 +2509,7 @@ func renderDeckToolsGroup(s State, ms ModeSession, includeLoop, includeHideBtn b
 					Variant:  "secondary",
 					Width:    28,
 					Height:   28,
+					Disabled: disabled || !ms.PreviewLoaded || ms.ProxyLoading || ms.ProxyRequired,
 					Tooltip:  "Fullscreen Monitor (F)",
 				}),
 			},
@@ -2485,6 +2552,7 @@ func renderCollapsedTimelineDeck(s State, ms ModeSession) pluginapi.UINode {
 	if modeUsesTrimRange(s.Mode) {
 		showLabel = "Show Timeline"
 	}
+	disabled := ms.Probe == nil || ms.Probe.DurationSec <= 0 || s.VideoPreviewMode == VideoPreviewOff
 	return pluginapi.UINode{
 		ID:   "timeline_deck",
 		Kind: pluginapi.UINodeRow,
@@ -2514,7 +2582,8 @@ func renderCollapsedTimelineDeck(s State, ms ModeSession) pluginapi.UINode {
 						Kind: pluginapi.UINodeButton,
 						Props: mustProps(pluginapi.UIButtonProps{
 							Label: playLabel, Icon: playIcon, Variant: "primary", Height: 28, PaddingX: 10, PaddingY: 3,
-							Tooltip: "Play / Pause / Resume (Space or K)",
+							Disabled: disabled,
+							Tooltip:  "Play / Pause / Resume (Space or K)",
 						}),
 					},
 					renderDeckTimeGroup(s, ms, modeUsesTrimRange(s.Mode)),
@@ -2969,6 +3038,13 @@ func nonEmptyStr(s, fallback string) string {
 }
 
 func clampIntDefault(v, def int) int {
+	if v <= 0 {
+		return def
+	}
+	return v
+}
+
+func clampFloatDefault(v, def float64) float64 {
 	if v <= 0 {
 		return def
 	}

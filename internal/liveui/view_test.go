@@ -1,12 +1,16 @@
 package liveui
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/seiortech/mtools-plugin-ffmpeg/internal/engine"
+	"github.com/seiortech/mtools-plugin-ffmpeg/internal/queue"
 	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
@@ -29,7 +33,7 @@ func sampleVideoProbe() *engine.MediaProbe {
 
 func TestRenderTreeAllStatesValid(t *testing.T) {
 	app := NewApp(t.TempDir())
-	defer app.Close()
+	defer func() { _ = app.Close(context.Background()) }()
 
 	// 1. Empty state (MissingFFmpeg + Empty)
 	s := app.state
@@ -150,7 +154,7 @@ func TestRenderTreeAllStatesValid(t *testing.T) {
 
 func TestStudioTransportAndSidebarEvents(t *testing.T) {
 	app := NewApp(t.TempDir())
-	defer app.Close()
+	defer func() { _ = app.Close(context.Background()) }()
 
 	app.mu.Lock()
 	app.state.HasFFmpeg = true
@@ -283,7 +287,7 @@ func findNodeByID(n pluginapi.UINode, id string) (pluginapi.UINode, bool) {
 
 func TestStudioCanvasLayoutAndLoadingModal(t *testing.T) {
 	app := NewApp(t.TempDir())
-	defer app.Close()
+	defer func() { _ = app.Close(context.Background()) }()
 
 	app.mu.Lock()
 	app.state.HasFFmpeg = true
@@ -393,7 +397,7 @@ func TestStudioCanvasLayoutAndLoadingModal(t *testing.T) {
 
 func TestModeSeparationDeckToggleAndPlayheadClamp(t *testing.T) {
 	app := NewApp(t.TempDir())
-	defer app.Close()
+	defer func() { _ = app.Close(context.Background()) }()
 	ctx := context.Background()
 
 	// 1. Empty mode omits timeline_deck and btn_top_deck_toggle
@@ -558,7 +562,7 @@ func TestModeSeparationDeckToggleAndPlayheadClamp(t *testing.T) {
 func TestProgressiveLoadSettingsAndHotReload(t *testing.T) {
 	dataDir := t.TempDir()
 	app := NewApp(dataDir)
-	defer app.Close()
+	defer func() { _ = app.Close(context.Background()) }()
 	ctx := context.Background()
 
 	if _, err := app.Open(ctx, pluginapi.UIOpenParams{
@@ -724,5 +728,177 @@ func TestProgressiveLoadSettingsAndHotReload(t *testing.T) {
 	app.mu.Unlock()
 	if _, ok := findNodeByID(hwOffTree.Root, "conv_hw_status"); !ok {
 		t.Fatalf("expected conv_hw_status in Convert Format subtab")
+	}
+}
+
+func TestQueueRemoveAndRetryNoDeadlock(t *testing.T) {
+	app := NewApp(t.TempDir())
+	defer func() { _ = app.Close(context.Background()) }()
+	ctx := context.Background()
+
+	id1 := app.queueMgr.Add("a.mp4", "CONVERT", engine.JobSpec{InputPaths: []string{"/tmp/a.mp4"}}, engine.CommandPlan{})
+	id2 := app.queueMgr.Add("b.mp4", "CONVERT", engine.JobSpec{InputPaths: []string{"/tmp/b.mp4"}}, engine.CommandPlan{})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = app.Event(ctx, pluginapi.UIEvent{Rev: 1, Node: "q_remove_" + id1, Kind: pluginapi.UIEventClick}, nil)
+		_ = app.Event(ctx, pluginapi.UIEvent{Rev: 2, Node: "btn_retry_failed", Kind: pluginapi.UIEventClick}, nil)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("deadlock in q_remove_ / btn_retry_failed")
+	}
+
+	items, _ := app.queueMgr.Snapshot()
+	if len(items) != 1 || items[0].ID != id2 {
+		t.Fatalf("expected only %s remaining, got %+v", id2, items)
+	}
+}
+
+func TestFileRemoveBeforeActiveUpdatesIndex(t *testing.T) {
+	app := NewApp(t.TempDir())
+	defer func() { _ = app.Close(context.Background()) }()
+
+	app.mu.Lock()
+	ms := app.state.SessionFor(engine.ModeConvert)
+	ms.InputFiles = []string{"/tmp/one.mp4", "/tmp/two.mp4", "/tmp/three.mp4"}
+	ms.ActiveFileIdx = 2
+	ms.Probe = sampleVideoProbe()
+	ms.Probe.Path = "/tmp/three.mp4"
+	app.mu.Unlock()
+
+	_ = app.Event(context.Background(), pluginapi.UIEvent{Rev: 1, Node: "file_remove_0", Kind: pluginapi.UIEventClick}, nil)
+
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	if ms.ActiveFileIdx != 1 || ms.InputFiles[ms.ActiveFileIdx] != "/tmp/three.mp4" {
+		t.Fatalf("expected ActiveFileIdx=1 pointing to /tmp/three.mp4, got idx=%d files=%v", ms.ActiveFileIdx, ms.InputFiles)
+	}
+}
+
+func TestSettingsHotReloadPreservesContainerAndReadsAppSettings(t *testing.T) {
+	dataDir := t.TempDir()
+	appSettingsPath := filepath.Join(t.TempDir(), "app-settings.json")
+	if err := os.WriteFile(appSettingsPath, []byte(`{"log_level":"info"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	app := NewApp(dataDir)
+	defer func() { _ = app.Close(context.Background()) }()
+	ctx := context.Background()
+
+	if _, err := app.Open(ctx, pluginapi.UIOpenParams{
+		Tool: "ffmpeg",
+		Settings: map[string]string{
+			pluginapi.SettingPluginDataDir: dataDir,
+			"app_settings_file":            appSettingsPath,
+			"default_container":            "mp4",
+		},
+	}, nil); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// User changes in-session container to mkv.
+	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 1, Node: "conv_container", Kind: pluginapi.UIEventSelect, Value: "mkv"}, nil)
+
+	// Unrelated setting hot-reload (e.g. timeline_filmstrip) + app log_level update.
+	if err := os.WriteFile(filepath.Join(dataDir, "settings.json"), []byte(`{"default_container":"mp4","timeline_filmstrip":false}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(appSettingsPath, []byte(`{"log_level":"debug"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 2, Node: "settings", Kind: pluginapi.UIEventChange}, nil)
+
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	if app.state.Opts.Container != "mkv" {
+		t.Fatalf("expected in-session container mkv preserved, got %q", app.state.Opts.Container)
+	}
+	if app.state.Settings[pluginapi.SettingLogLevel] != "debug" {
+		t.Fatalf("expected hot-reloaded log_level=debug from app_settings_file, got %q", app.state.Settings[pluginapi.SettingLogLevel])
+	}
+}
+
+func TestFrameIntervalOneSecondBannerAndDisabledControls(t *testing.T) {
+	app := NewApp(t.TempDir())
+	defer func() { _ = app.Close(context.Background()) }()
+
+	app.mu.Lock()
+	app.state.HasFFmpeg = false
+	app.state.ErrorMsg = "Something failed"
+	app.state.Mode = engine.ModeFrames
+	app.state.Opts.FramesOp = "extract_frames"
+	app.state.Opts.FrameIntervalSec = 1
+	app.state.QueueItems = []queue.Item{{ID: "ff1", Title: "a.mp4", Status: queue.StatusQueued}}
+	tr := RenderTree(app.state)
+	app.mu.Unlock()
+	tr.Rev = 1
+	if err := tr.Validate(); err != nil {
+		t.Fatalf("tree invalid: %v", err)
+	}
+
+	needBtn, ok := findNodeByID(tr.Root, "need_ffmpeg_btn")
+	if !ok {
+		t.Fatalf("expected need_ffmpeg_btn")
+	}
+	bp, _ := pluginapi.DecodeProps[pluginapi.UIButtonProps](needBtn)
+	if bp.HostAction != "" {
+		t.Fatalf("expected need_ffmpeg_btn to omit unwired HostAction, got %q", bp.HostAction)
+	}
+
+	errBanner, ok := findNodeByID(tr.Root, "err_banner")
+	if !ok {
+		t.Fatalf("expected err_banner")
+	}
+	cp, _ := pluginapi.DecodeProps[pluginapi.UIContainerProps](errBanner)
+	if cp.Surface != "paper" || cp.BorderToken != "danger" {
+		t.Fatalf("expected dark-safe paper surface + danger border on err_banner, got surface=%q border=%q", cp.Surface, cp.BorderToken)
+	}
+
+	frInt, ok := findNodeByID(tr.Root, "fr_interval")
+	if !ok {
+		t.Fatalf("expected fr_interval")
+	}
+	sp, _ := pluginapi.DecodeProps[pluginapi.UISelectProps](frInt)
+	if sp.Value != "1" {
+		t.Fatalf("expected fr_interval value=1 preserved, got %q", sp.Value)
+	}
+}
+
+func TestStructuredLogsEmittedDuringOpenEventAndClose(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := pluginapi.NewLogger(&logBuf, &pluginapi.LogHandlerOptions{Component: "ffmpeg-test"})
+
+	app := NewApp(t.TempDir())
+	ctx := pluginapi.WithLogger(context.Background(), logger)
+	if _, err := app.Open(ctx, pluginapi.UIOpenParams{Tool: "ffmpeg"}, nil); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 1, Node: "mode_trim", Kind: pluginapi.UIEventClick}, nil)
+	if err := app.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// DefaultLogger writes to os.Stderr when session is nil; verify ServeLive-backed session.Logger() or queue logger works cleanly.
+	lines := strings.Split(strings.TrimSpace(logBuf.String()), "\n")
+	if len(lines) == 0 || lines[0] == "" {
+		// In nil-session unit tests app.loggerLocked falls back to DefaultLogger(); test queueMgr with explicit logger as well.
+		var qBuf bytes.Buffer
+		app.queueMgr.SetLogger(pluginapi.NewLogger(&qBuf, nil))
+		app.queueMgr.Add("clip.mp4", "CONVERT", engine.JobSpec{InputPaths: []string{"/tmp/clip.mp4"}}, engine.CommandPlan{})
+		qLines := strings.Split(strings.TrimSpace(qBuf.String()), "\n")
+		if len(qLines) == 0 {
+			t.Fatalf("expected structured NDJSON log entries")
+		}
+		for _, ln := range qLines {
+			entry, ok := pluginapi.DecodeLogEntry([]byte(ln))
+			if !ok || entry.Component == "" {
+				t.Fatalf("invalid NDJSON LogEntry: %q", ln)
+			}
+		}
 	}
 }

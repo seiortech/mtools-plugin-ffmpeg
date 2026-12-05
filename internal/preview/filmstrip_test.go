@@ -1,13 +1,19 @@
 package preview
 
 import (
+	"bytes"
+	"context"
 	"image"
 	"image/color"
 	"image/draw"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/seiortech/mtools-plugin-ffmpeg/internal/engine"
+	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
 func TestBuildFilmstripFilterUsesIncreaseCrop(t *testing.T) {
@@ -81,5 +87,31 @@ func TestBuildSingleProcessFilmstripArgsWithHW(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(BuildSingleProcessFilmstripArgsWithHW("/tmp/demo.mp4", 10.0, 3, 96, 54, engine.HWPlan{Mode: engine.HWAccelOff}, "/tmp/out.jpg"), " "), "-hwaccel") {
 		t.Fatalf("expected HWAccelOff to omit -hwaccel")
+	}
+}
+
+func TestSaveHDFrameAtomicAndLogs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture uses sh")
+	}
+	tmp := t.TempDir()
+	fakeFF := filepath.Join(tmp, "ffmpeg")
+	script := "#!/bin/sh\necho 'encoder error' >&2\nexit 1\n"
+	if err := os.WriteFile(fakeFF, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	ctx := pluginapi.WithLogger(context.Background(), pluginapi.NewLogger(&logBuf, nil))
+	outPath := filepath.Join(tmp, "snap.png")
+	err := SaveHDFrame(ctx, fakeFF, "/tmp/demo.mp4", 1.5, outPath)
+	if err == nil || !strings.Contains(err.Error(), "encoder error") {
+		t.Fatalf("expected stderr error in SaveHDFrame, got %v", err)
+	}
+	if _, statErr := os.Stat(outPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no partial output file on failure")
+	}
+	if !strings.Contains(logBuf.String(), `"component":"preview"`) {
+		t.Fatalf("expected preview structured log, got %s", logBuf.String())
 	}
 }

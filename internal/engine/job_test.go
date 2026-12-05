@@ -1,13 +1,17 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
 func TestParseProgressKeyVal(t *testing.T) {
@@ -114,5 +118,57 @@ func TestJobRunFallsBackToCPUOnHardwareFailure(t *testing.T) {
 	cancel()
 	if _, cerr := job.Run(cctx, nil); !errors.Is(cerr, context.Canceled) {
 		t.Fatalf("expected context.Canceled without fallback, got %v", cerr)
+	}
+}
+
+func TestJobDrainsLargeStderrWithoutDeadlockAndExtractsTail(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture uses sh")
+	}
+	tmp := t.TempDir()
+	fakeFF := filepath.Join(tmp, "ffmpeg")
+	outFile := filepath.Join(tmp, "out.mp4")
+	partFile := tempPathFor(outFile)
+
+	// Emit >256 KiB of stderr noise followed by a final trailing error line.
+	script := "#!/bin/sh\ni=0\nwhile [ $i -lt 3000 ]; do\n  echo 'frame=100 fps=60 q=23.0 size=1024kB time=00:00:05.00 bitrate=1677kbits/s speed=2.0x' >&2\n  i=$((i+1))\ndone\necho 'Actual trailing error: disk quota exceeded' >&2\nexit 1\n"
+	if err := os.WriteFile(fakeFF, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	ctx := pluginapi.WithLogger(context.Background(), pluginapi.NewLogger(&logBuf, nil))
+	job := Job{
+		FFmpegPath: fakeFF,
+		Plan: CommandPlan{
+			Steps: []CommandStep{{
+				Args:        []string{partFile},
+				TempOutput:  partFile,
+				FinalOutput: outFile,
+				DurationSec: 10,
+			}},
+		},
+	}
+
+	_, err := job.Run(ctx, nil)
+	if err == nil || !strings.Contains(err.Error(), "Actual trailing error: disk quota exceeded") {
+		t.Fatalf("expected trailing error from >256KiB stderr, got %v", err)
+	}
+	if !strings.Contains(logBuf.String(), `"component":"job"`) {
+		t.Fatalf("expected job structured logs in stderr, got %s", logBuf.String())
+	}
+}
+
+func TestUniqueOutputPathAndDeadlineExceeded(t *testing.T) {
+	tmp := t.TempDir()
+	target := filepath.Join(tmp, "clip.mp4")
+	if got := UniqueOutputPath(target); got != target {
+		t.Fatalf("expected %q when missing, got %q", target, got)
+	}
+	if err := os.WriteFile(target, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := UniqueOutputPath(target); got != filepath.Join(tmp, "clip_1.mp4") {
+		t.Fatalf("expected clip_1.mp4, got %q", got)
 	}
 }

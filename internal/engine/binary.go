@@ -17,12 +17,17 @@ import (
 	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
-const ffbinariesBaseURL = "https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v6.1/"
+const (
+	ffbinariesBaseURL     = "https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v6.1/"
+	maxBinaryArchiveBytes = 256 << 20
+)
 
 var (
 	ErrMissingFFmpeg       = errors.New("ffmpeg executable is missing")
 	ErrMissingFFprobe      = errors.New("ffprobe executable is missing")
 	ErrUnsupportedPlatform = errors.New("unsupported platform for automatic binary download")
+	ErrArchiveTooLarge     = errors.New("downloaded binary archive exceeds size limit")
+	ErrUnsafeArchive       = errors.New("downloaded archive contains unsafe entry")
 )
 
 var httpClient = &http.Client{
@@ -110,15 +115,24 @@ func EnsureFFprobeInDir(ctx context.Context, targetDir string, onProgress func(d
 }
 
 func ensureToolInDir(ctx context.Context, tool, targetDir string, onProgress func(done, total int64)) (string, error) {
+	log := pluginapi.LoggerFromContext(ctx).With("component", "binary", "tool", tool)
 	assetURL, err := ffbinaryURL(tool)
 	if err != nil {
+		log.Error("unsupported platform for binary download", "os", runtime.GOOS, "arch", runtime.GOARCH)
 		return "", err
 	}
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+		log.Debug("downloading macos-64 binary for Apple Silicon (runs under Rosetta)")
+	}
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		log.Error("create target binary dir failed", "err", pluginapi.RedactString(err.Error()))
 		return "", err
 	}
 	zipDest := filepath.Join(targetDir, tool+".zip")
+	log.Info("binary download started", "target_dir", filepath.Base(targetDir))
+	start := time.Now()
 	if err := downloadFileResumable(ctx, httpClient, assetURL, zipDest, 0o644, onProgress); err != nil {
+		log.Error("binary download failed", "duration_ms", time.Since(start).Milliseconds(), "err", pluginapi.RedactString(err.Error()))
 		return "", err
 	}
 	defer os.Remove(zipDest)
@@ -129,12 +143,15 @@ func ensureToolInDir(ctx context.Context, tool, targetDir string, onProgress fun
 	}
 	dest := filepath.Join(targetDir, binName)
 	if err := extractSingleBinaryFromZip(zipDest, binName, dest); err != nil {
+		log.Error("binary extraction failed", "err", pluginapi.RedactString(err.Error()))
 		return "", err
 	}
+	log.Info("binary installed", "dest", filepath.Base(dest), "duration_ms", time.Since(start).Milliseconds())
 	return dest, nil
 }
 
 func downloadFileResumable(ctx context.Context, client *http.Client, rawURL, dest string, mode os.FileMode, onProgress func(done, total int64)) error {
+	log := pluginapi.LoggerFromContext(ctx).With("component", "binary")
 	if client == nil {
 		client = httpClient
 	}
@@ -143,8 +160,21 @@ func downloadFileResumable(ctx context.Context, client *http.Client, rawURL, des
 	}
 	partPath := dest + ".part"
 
+	backoffs := []time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			wait := backoffs[min(attempt-1, len(backoffs)-1)]
+			log.Warn("retrying binary download", "attempt", attempt+1, "backoff_ms", wait.Milliseconds())
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				_ = os.Remove(partPath)
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
 		if ctx.Err() != nil {
 			_ = os.Remove(partPath)
 			return ctx.Err()
@@ -168,12 +198,25 @@ func downloadFileResumable(ctx context.Context, client *http.Client, rawURL, des
 			continue
 		}
 
+		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			resp.Body.Close()
+			log.Warn("HTTP 416 range not satisfiable; resetting partial download")
+			_ = os.Remove(partPath)
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+			continue
+		}
 		if resp.StatusCode == http.StatusOK && offset > 0 {
 			offset = 0
 		} else if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 			resp.Body.Close()
 			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
 			continue
+		}
+
+		if resp.ContentLength > 0 && offset+resp.ContentLength > maxBinaryArchiveBytes {
+			resp.Body.Close()
+			_ = os.Remove(partPath)
+			return ErrArchiveTooLarge
 		}
 
 		flags := os.O_CREATE | os.O_WRONLY
@@ -203,6 +246,9 @@ func downloadFileResumable(ctx context.Context, client *http.Client, rawURL, des
 			for {
 				n, rerr := resp.Body.Read(buf)
 				if n > 0 {
+					if written+int64(n) > maxBinaryArchiveBytes {
+						return ErrArchiveTooLarge
+					}
 					if _, werr := f.Write(buf[:n]); werr != nil {
 						return werr
 					}
@@ -227,9 +273,18 @@ func downloadFileResumable(ctx context.Context, client *http.Client, rawURL, des
 				onProgress(written, total)
 			}
 			if err := os.Chmod(partPath, mode); err != nil {
+				_ = os.Remove(partPath)
 				return err
 			}
-			return os.Rename(partPath, dest)
+			if err := os.Rename(partPath, dest); err != nil {
+				_ = os.Remove(partPath)
+				return err
+			}
+			return nil
+		}
+		if errors.Is(copyErr, ErrArchiveTooLarge) {
+			_ = os.Remove(partPath)
+			return copyErr
 		}
 		lastErr = copyErr
 		if ctx.Err() != nil {
@@ -251,24 +306,42 @@ func extractSingleBinaryFromZip(zipPath, targetName, destPath string) error {
 		if filepath.Base(f.Name) != targetName || f.FileInfo().IsDir() {
 			continue
 		}
+		if f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink %s", ErrUnsafeArchive, targetName)
+		}
 		rc, err := f.Open()
 		if err != nil {
 			return err
 		}
-		tmp := destPath + ".tmp"
-		out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+		out, err := os.CreateTemp(filepath.Dir(destPath), targetName+".tmp-*")
 		if err != nil {
 			rc.Close()
 			return err
 		}
-		_, copyErr := io.Copy(out, io.LimitReader(rc, 256*1024*1024))
-		out.Close()
-		rc.Close()
+		tmp := out.Name()
+		n, copyErr := io.Copy(out, io.LimitReader(rc, maxBinaryArchiveBytes+1))
+		_ = rc.Close()
+		if copyErr == nil && n > maxBinaryArchiveBytes {
+			copyErr = ErrArchiveTooLarge
+		}
+		if copyErr == nil {
+			copyErr = out.Chmod(0o755)
+		}
+		if copyErr == nil {
+			copyErr = out.Sync()
+		}
+		if cerr := out.Close(); copyErr == nil && cerr != nil {
+			copyErr = cerr
+		}
 		if copyErr != nil {
 			_ = os.Remove(tmp)
 			return copyErr
 		}
-		return os.Rename(tmp, destPath)
+		if err := renameTempOutput(tmp, destPath, true); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+		return nil
 	}
 	return fmt.Errorf("%s not found in downloaded archive", targetName)
 }

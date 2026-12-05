@@ -7,9 +7,9 @@ import (
 	"syscall"
 )
 
-// prepareCommand sets up a new process group for the subprocess so all child
+// PrepareCommand sets up a new process group for the subprocess so all child
 // processes can be terminated together on cancellation.
-func prepareCommand(cmd *exec.Cmd) {
+func PrepareCommand(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
@@ -17,4 +17,8 @@ func prepareCommand(cmd *exec.Cmd) {
 		}
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
+}
+
+func prepareCommand(cmd *exec.Cmd) {
+	PrepareCommand(cmd)
 }

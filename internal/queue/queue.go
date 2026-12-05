@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -44,11 +46,29 @@ type Manager struct {
 	nextID   int
 	running  bool
 	cancelFn context.CancelFunc
-	onChange func()
+	onChange func(force bool)
+	logger   *slog.Logger
+	wg       sync.WaitGroup
 }
 
-func NewManager(onChange func()) *Manager {
+func NewManager(onChange func(force bool)) *Manager {
 	return &Manager{onChange: onChange}
+}
+
+func (m *Manager) SetLogger(l *slog.Logger) {
+	m.mu.Lock()
+	m.logger = l
+	m.mu.Unlock()
+}
+
+func (m *Manager) log() *slog.Logger {
+	m.mu.Lock()
+	l := m.logger
+	m.mu.Unlock()
+	if l == nil {
+		return pluginapi.DefaultLogger().With("component", "queue")
+	}
+	return l.With("component", "queue")
 }
 
 func (m *Manager) Add(title, label string, spec engine.JobSpec, plan engine.CommandPlan) string {
@@ -70,43 +90,56 @@ func (m *Manager) Add(title, label string, spec engine.JobSpec, plan engine.Comm
 	})
 	cb := m.onChange
 	m.mu.Unlock()
+	m.log().Info("queue item added", "job_id", id, "title", title, "mode", spec.Mode)
 	if cb != nil {
-		cb()
+		cb(true)
 	}
 	return id
 }
 
 func (m *Manager) Remove(id string) {
 	m.mu.Lock()
+	removed := false
 	filtered := m.items[:0]
 	for _, it := range m.items {
 		if it.ID == id && it.Status != StatusRunning {
+			removed = true
 			continue
 		}
 		filtered = append(filtered, it)
 	}
+	clear(m.items[len(filtered):])
 	m.items = filtered
 	cb := m.onChange
 	m.mu.Unlock()
-	if cb != nil {
-		cb()
+	if removed {
+		m.log().Debug("queue item removed", "job_id", id)
+		if cb != nil {
+			cb(true)
+		}
 	}
 }
 
 func (m *Manager) ClearCompleted() {
 	m.mu.Lock()
+	cleared := 0
 	filtered := m.items[:0]
 	for _, it := range m.items {
 		if it.Status == StatusDone || it.Status == StatusCanceled {
+			cleared++
 			continue
 		}
 		filtered = append(filtered, it)
 	}
+	clear(m.items[len(filtered):])
 	m.items = filtered
 	cb := m.onChange
 	m.mu.Unlock()
-	if cb != nil {
-		cb()
+	if cleared > 0 {
+		m.log().Debug("cleared completed queue items", "count", cleared)
+		if cb != nil {
+			cb(true)
+		}
 	}
 }
 
@@ -124,8 +157,11 @@ func (m *Manager) RetryFailed() int {
 	}
 	cb := m.onChange
 	m.mu.Unlock()
-	if cb != nil && count > 0 {
-		cb()
+	if count > 0 {
+		m.log().Info("re-queued failed/canceled items", "count", count)
+		if cb != nil {
+			cb(true)
+		}
 	}
 	return count
 }
@@ -133,9 +169,28 @@ func (m *Manager) RetryFailed() int {
 func (m *Manager) CancelActive() {
 	m.mu.Lock()
 	cancel := m.cancelFn
+	running := m.running
 	m.mu.Unlock()
+	if running {
+		m.log().Info("canceling active queue")
+	}
 	if cancel != nil {
 		cancel()
+	}
+}
+
+// Wait blocks until any active queue run finishes or ctx is canceled.
+func (m *Manager) Wait(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -143,7 +198,10 @@ func (m *Manager) Snapshot() ([]Item, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]Item, len(m.items))
-	copy(out, m.items)
+	for i, it := range m.items {
+		it.Outputs = slices.Clone(it.Outputs)
+		out[i] = it
+	}
 	return out, m.running
 }
 
@@ -163,9 +221,17 @@ func (m *Manager) Start(parentCtx context.Context, workers int, execFn Executor)
 	ctx, cancel := context.WithCancel(parentCtx)
 	m.running = true
 	m.cancelFn = cancel
+	cbStart := m.onChange
 	m.mu.Unlock()
 
+	m.log().Info("queue started", "workers", workers)
+	if cbStart != nil {
+		cbStart(true)
+	}
+
+	m.wg.Add(1)
 	go func() {
+		defer m.wg.Done()
 		defer func() {
 			cancel()
 			m.mu.Lock()
@@ -173,34 +239,35 @@ func (m *Manager) Start(parentCtx context.Context, workers int, execFn Executor)
 			m.cancelFn = nil
 			cb := m.onChange
 			m.mu.Unlock()
+			m.log().Info("queue stopped")
 			if cb != nil {
-				cb()
+				cb(true)
 			}
 		}()
 
-		var wg sync.WaitGroup
+		var workerWG sync.WaitGroup
 		for w := 0; w < workers; w++ {
-			wg.Add(1)
+			workerWG.Add(1)
 			go func() {
-				defer wg.Done()
+				defer workerWG.Done()
 				for {
-					item, idx, ok := m.claimNext()
+					item, ok := m.claimNext()
 					if !ok {
 						return
 					}
 					if ctx.Err() != nil {
-						m.finishItem(idx, StatusCanceled, 0, "Canceled", nil, "")
+						m.finishItem(item.ID, StatusCanceled, 0, "Canceled", nil, "")
 						return
 					}
 
-					res, err := execFn(ctx, item, func(p pluginapi.Progress) {
-						m.updateProgress(idx, p.Done, p.Message)
-					})
+					res, err := m.runSafe(ctx, item, execFn)
 					if err != nil {
-						if errors.Is(err, context.Canceled) || ctx.Err() != nil {
-							m.finishItem(idx, StatusCanceled, 0, "Canceled", nil, "")
+						if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+							m.log().Info("queue item canceled", "job_id", item.ID)
+							m.finishItem(item.ID, StatusCanceled, 0, "Canceled", nil, "")
 						} else {
-							m.finishItem(idx, StatusFailed, 0, "Failed", nil, err.Error())
+							m.log().Error("queue item failed", "job_id", item.ID, "err", pluginapi.RedactString(err.Error()))
+							m.finishItem(item.ID, StatusFailed, 0, "Failed", nil, err.Error())
 						}
 						continue
 					}
@@ -208,61 +275,93 @@ func (m *Manager) Start(parentCtx context.Context, workers int, execFn Executor)
 					if msg == "" && len(res.Outputs) > 0 {
 						msg = "Saved " + filepath.Base(res.Outputs[0])
 					}
-					m.finishItem(idx, StatusDone, 100, msg, res.Outputs, "")
+					m.log().Info("queue item completed", "job_id", item.ID, "outputs", len(res.Outputs))
+					m.finishItem(item.ID, StatusDone, 100, msg, res.Outputs, "")
 				}
 			}()
 		}
-		wg.Wait()
+		workerWG.Wait()
 	}()
 }
 
-func (m *Manager) claimNext() (Item, int, bool) {
+func (m *Manager) runSafe(ctx context.Context, item Item, execFn Executor) (res pluginapi.RunResult, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			m.log().Error("queue worker panicked", "job_id", item.ID, "panic", pluginapi.RedactString(fmt.Sprint(r)))
+			err = fmt.Errorf("internal worker panic: %v", r)
+		}
+	}()
+	return execFn(ctx, item, func(p pluginapi.Progress) {
+		m.updateProgress(item.ID, p.Done, p.Message)
+	})
+}
+
+func (m *Manager) findIndexByIDLocked(id string) int {
+	for i := range m.items {
+		if m.items[i].ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func (m *Manager) claimNext() (Item, bool) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	var claimed Item
+	var ok bool
 	for i := range m.items {
 		if m.items[i].Status == StatusQueued {
 			m.items[i].Status = StatusRunning
 			m.items[i].Progress = 0
 			m.items[i].Error = ""
 			m.items[i].Message = "Starting..."
-			it := m.items[i]
-			cb := m.onChange
-			if cb != nil {
-				go cb()
-			}
-			return it, i, true
+			claimed = m.items[i]
+			ok = true
+			break
 		}
 	}
-	return Item{}, -1, false
+	cb := m.onChange
+	m.mu.Unlock()
+	if ok {
+		m.log().Info("queue item claimed", "job_id", claimed.ID, "title", claimed.Title)
+		if cb != nil {
+			cb(true)
+		}
+	}
+	return claimed, ok
 }
 
-func (m *Manager) updateProgress(idx int, pct float64, msg string) {
+func (m *Manager) updateProgress(id string, pct float64, msg string) {
 	m.mu.Lock()
-	if idx >= 0 && idx < len(m.items) && m.items[idx].Status == StatusRunning {
+	updated := false
+	if idx := m.findIndexByIDLocked(id); idx >= 0 && m.items[idx].Status == StatusRunning {
 		m.items[idx].Progress = pct
 		if msg != "" {
 			m.items[idx].Message = msg
 		}
+		updated = true
 	}
 	cb := m.onChange
 	m.mu.Unlock()
-	if cb != nil {
-		cb()
+	if updated && cb != nil {
+		cb(false)
 	}
 }
 
-func (m *Manager) finishItem(idx int, st Status, pct float64, msg string, outputs []string, errMsg string) {
+func (m *Manager) finishItem(id string, st Status, pct float64, msg string, outputs []string, errMsg string) {
 	m.mu.Lock()
-	if idx >= 0 && idx < len(m.items) {
+	updated := false
+	if idx := m.findIndexByIDLocked(id); idx >= 0 {
 		m.items[idx].Status = st
 		m.items[idx].Progress = pct
 		m.items[idx].Message = msg
-		m.items[idx].Outputs = outputs
+		m.items[idx].Outputs = slices.Clone(outputs)
 		m.items[idx].Error = errMsg
+		updated = true
 	}
 	cb := m.onChange
 	m.mu.Unlock()
-	if cb != nil {
-		cb()
+	if updated && cb != nil {
+		cb(true)
 	}
 }

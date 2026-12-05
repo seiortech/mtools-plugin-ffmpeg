@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -224,5 +225,110 @@ func TestBuildCommandPlanHardwareAccelAndFallback(t *testing.T) {
 	}
 	if slices.Contains(losslessPlan.Steps[0].Args, "-hwaccel") || len(losslessPlan.Steps[0].FallbackArgs) != 0 {
 		t.Fatalf("expected lossless trim copy to skip -hwaccel and FallbackArgs, got args=%v fb=%v", losslessPlan.Steps[0].Args, losslessPlan.Steps[0].FallbackArgs)
+	}
+}
+
+func TestCRFPreservationSubtitlesAudioAndEvenScale(t *testing.T) {
+	probe := &MediaProbe{
+		Path:         "/tmp/in.mp4",
+		DurationSec:  30,
+		VideoStreams: []VideoStreamInfo{{Index: 0, Codec: "h264", Width: 1920, Height: 1080}},
+		AudioStreams: []AudioStreamInfo{{Index: 1, Codec: "aac", Channels: 2}},
+	}
+
+	// 1. CRF 16 preserved in Trim re-encode and Subtitle burn (no upward clamping to 20/21).
+	trimPlan, err := BuildCommandPlan(JobSpec{
+		Mode:       ModeTrim,
+		InputPaths: []string{"/tmp/in.mp4"},
+		StartSec:   1,
+		EndSec:     10,
+		OutputDir:  "/tmp/out",
+		Opts:       TranscodeOptions{LosslessCut: false, Container: "mp4", VideoCodec: "libx264", CRF: 16},
+	}, probe)
+	if err != nil {
+		t.Fatalf("trim crf 16: %v", err)
+	}
+	if !slices.Contains(trimPlan.Steps[0].Args, "16") {
+		t.Fatalf("expected CRF 16 preserved in trim re-encode, got %v", trimPlan.Steps[0].Args)
+	}
+
+	// 2. Subtitle burn escapes [, ], ,, ; and routes through HW encoder + CPU fallback.
+	subPlan, err := BuildCommandPlan(JobSpec{
+		Mode:       ModeStreams,
+		InputPaths: []string{"/tmp/in.mp4"},
+		OutputDir:  "/tmp/out",
+		Opts: TranscodeOptions{
+			Container:       "mp4",
+			VideoCodec:      "libx264",
+			CRF:             15,
+			SubMode:         "burn",
+			ExternalSubPath: "/tmp/[Sub] Movie, 2025;1.srt",
+		},
+		HW: HWPlan{Mode: HWAccelAuto, Backend: HWBackendVideoToolbox, DecodeMethod: "videotoolbox", H264Encoder: "h264_videotoolbox"},
+	}, probe)
+	if err != nil {
+		t.Fatalf("sub burn: %v", err)
+	}
+	joined := strings.Join(subPlan.Steps[0].Args, " ")
+	if !strings.Contains(joined, `\[Sub\]`) || !strings.Contains(joined, `\,`) || !strings.Contains(joined, `\;`) {
+		t.Fatalf("expected escaped [, ], ,, ; in subtitles filter, got %s", joined)
+	}
+	if !slices.Contains(subPlan.Steps[0].Args, "h264_videotoolbox") || !slices.Contains(subPlan.Steps[0].FallbackArgs, "libx264") || !slices.Contains(subPlan.Steps[0].FallbackArgs, "15") {
+		t.Fatalf("expected HW burn + CPU CRF 15 fallback, got args=%v fb=%v", subPlan.Steps[0].Args, subPlan.Steps[0].FallbackArgs)
+	}
+
+	// 3. WebM soft-mux uses webvtt; Convert copy honors MuteAudio; Frames rejects audio-only.
+	webmSub, err := BuildCommandPlan(JobSpec{
+		Mode:       ModeStreams,
+		InputPaths: []string{"/tmp/in.webm"},
+		OutputDir:  "/tmp/out",
+		Opts:       TranscodeOptions{Container: "webm", SubMode: "soft_mux", ExternalSubPath: "/tmp/sub.vtt"},
+	}, probe)
+	if err != nil || !slices.Contains(webmSub.Steps[0].Args, "webvtt") {
+		t.Fatalf("expected webvtt for webm soft-mux, got err=%v args=%v", err, webmSub.Steps)
+	}
+
+	convCopyMute, err := BuildCommandPlan(JobSpec{
+		Mode:       ModeConvert,
+		InputPaths: []string{"/tmp/in.mp4"},
+		OutputDir:  "/tmp/out",
+		Opts:       TranscodeOptions{Container: "mp4", VideoCodec: "copy", MuteAudio: true},
+	}, probe)
+	if err != nil || !slices.Contains(convCopyMute.Steps[0].Args, "-an") || !slices.Contains(convCopyMute.Steps[0].Args, "+faststart") {
+		t.Fatalf("expected -an and +faststart for convert copy+mute, got err=%v args=%v", err, convCopyMute.Steps)
+	}
+
+	audioOnlyProbe := &MediaProbe{Path: "/tmp/song.mp3", DurationSec: 60, AudioStreams: []AudioStreamInfo{{Index: 0, Codec: "mp3"}}}
+	if _, err := BuildCommandPlan(JobSpec{
+		Mode:       ModeFrames,
+		InputPaths: []string{"/tmp/song.mp3"},
+		OutputDir:  "/tmp/out",
+	}, audioOnlyProbe); !errors.Is(err, ErrNoVideoStream) {
+		t.Fatalf("expected ErrNoVideoStream for audio-only frames mode, got %v", err)
+	}
+
+	// 4. Even-height scale filter, hvc1 in MOV, CPU prores_ks without -crf.
+	hevcMov, err := BuildCommandPlan(JobSpec{
+		Mode:       ModeConvert,
+		InputPaths: []string{"/tmp/in.mp4"},
+		OutputDir:  "/tmp/out",
+		Opts:       TranscodeOptions{Container: "mov", VideoCodec: "libx265", ScaleHeight: 720},
+	}, probe)
+	if err != nil {
+		t.Fatalf("hevc mov: %v", err)
+	}
+	movJoined := strings.Join(hevcMov.Steps[0].Args, " ")
+	if !strings.Contains(movJoined, "trunc(min(ih\\,720)/2)*2") || !strings.Contains(movJoined, "-tag:v hvc1") {
+		t.Fatalf("expected even scale and -tag:v hvc1 for libx265 in mov, got %s", movJoined)
+	}
+
+	proresPlan, err := BuildCommandPlan(JobSpec{
+		Mode:       ModeConvert,
+		InputPaths: []string{"/tmp/in.mp4"},
+		OutputDir:  "/tmp/out",
+		Opts:       TranscodeOptions{Container: "mov", VideoCodec: "prores_ks"},
+	}, probe)
+	if err != nil || slices.Contains(proresPlan.Steps[0].Args, "-crf") || !slices.Contains(proresPlan.Steps[0].Args, "yuv422p10le") {
+		t.Fatalf("expected CPU prores_ks without -crf and with yuv422p10le, got err=%v args=%v", err, proresPlan.Steps)
 	}
 }

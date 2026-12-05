@@ -48,7 +48,7 @@ func TestManifestAndSurfacesValid(t *testing.T) {
 
 func TestServeLiveRoundtrip(t *testing.T) {
 	app := liveui.NewApp(t.TempDir())
-	defer app.Close()
+	defer func() { _ = app.Close(context.Background()) }()
 	runner := &ffRunner{dataDir: t.TempDir(), app: app}
 	identity := pluginapi.InitializeResult{
 		Protocol: pluginapi.Protocol,

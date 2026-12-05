@@ -128,11 +128,24 @@ func TestBuildProxyArgs(t *testing.T) {
 		AudioStreams: []engine.AudioStreamInfo{{Codec: "opus"}},
 	}
 	vp9Args := BuildProxyArgs("/tmp/clip.webm", vp9Probe, "/tmp/out.mp4")
-	if !slices.Contains(vp9Args, "libx264") || !slices.Contains(vp9Args, "ultrafast") || !slices.Contains(vp9Args, "-threads") || !slices.Contains(vp9Args, "4") || !slices.Contains(vp9Args, "scale=-2:min(ih\\,480)") {
-		t.Fatalf("expected 480p libx264 ultrafast -threads 4 proxy for vp9, got %v", vp9Args)
+	if !slices.Contains(vp9Args, "libx264") || !slices.Contains(vp9Args, "ultrafast") || !slices.Contains(vp9Args, "-threads") || !slices.Contains(vp9Args, "4") || !slices.Contains(vp9Args, "scale=-2:trunc(min(ih\\,480)/2)*2") {
+		t.Fatalf("expected 480p libx264 ultrafast -threads 4 even-height proxy for vp9, got %v", vp9Args)
 	}
 	if slices.Contains(vp9Args, "+faststart") {
 		t.Fatalf("expected local proxy args to omit +faststart, got %v", vp9Args)
+	}
+
+	// HEVC MKV fast-remux must include -tag:v hvc1 for macOS AVFoundation playback
+	if runtime.GOOS != "linux" {
+		hevcProbe := &engine.MediaProbe{
+			Path:         "/tmp/hevc.mkv",
+			VideoStreams: []engine.VideoStreamInfo{{Codec: "hevc"}},
+			AudioStreams: []engine.AudioStreamInfo{{Codec: "aac"}},
+		}
+		hevcArgs := BuildProxyArgs("/tmp/hevc.mkv", hevcProbe, "/tmp/out.mp4")
+		if !slices.Contains(hevcArgs, "-tag:v") || !slices.Contains(hevcArgs, "hvc1") {
+			t.Fatalf("expected -tag:v hvc1 on HEVC fast-remux proxy, got %v", hevcArgs)
+		}
 	}
 
 	// Oversized H.264 MKV (>240 MiB) must transcode to 480p instead of stream-copying over the 256 MiB host asset limit

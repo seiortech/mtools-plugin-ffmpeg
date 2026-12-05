@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/seiortech/mtools-plugin-ffmpeg/internal/engine"
+	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
 var ErrFrameGrabFailed = errors.New("ffmpeg frame capture failed")
@@ -126,6 +127,7 @@ func BuildFilmstripWithHW(
 	hw engine.HWPlan,
 	outPath string,
 ) error {
+	log := pluginapi.LoggerFromContext(ctx).With("component", "preview")
 	if strings.TrimSpace(ffmpegBin) == "" {
 		return errors.New("ffmpeg executable is missing")
 	}
@@ -145,40 +147,64 @@ func BuildFilmstripWithHW(
 		return err
 	}
 
+	baseFile := filepath.Base(filePath)
+	start := time.Now()
+	log.Debug("filmstrip build started", "file", baseFile, "tiles", numTiles, "hw_decode", hw.DecodeMethod)
+
 	tmp := outPath + ".tmp.jpg"
 	if len(engine.DecodeInputPrefix(hw)) > 0 {
 		hctx, hcancel := context.WithTimeout(ctx, 15*time.Second)
 		hwArgs := BuildSingleProcessFilmstripArgsWithHW(filePath, durationSec, numTiles, tileW, tileH, hw, tmp)
-		err := exec.CommandContext(hctx, ffmpegBin, hwArgs...).Run()
+		hwCmd := exec.CommandContext(hctx, ffmpegBin, hwArgs...)
+		engine.PrepareCommand(hwCmd)
+		hwErrTail := engine.NewTailBuffer(32 * 1024)
+		hwCmd.Stderr = hwErrTail
+		err := hwCmd.Run()
 		hcancel()
 		if err == nil {
 			if info, serr := os.Stat(tmp); serr == nil && info.Size() > 0 {
 				if rerr := os.Rename(tmp, outPath); rerr == nil {
+					log.Info("filmstrip built", "file", baseFile, "mode", "hw_single", "duration_ms", time.Since(start).Milliseconds())
 					return nil
 				}
 			}
 		}
 		_ = os.Remove(tmp)
 		if ctx.Err() != nil {
+			log.Info("filmstrip canceled", "file", baseFile)
 			return ctx.Err()
 		}
+		log.Warn("hardware filmstrip failed; falling back to CPU single-process",
+			"file", baseFile,
+			"stderr_tail", engine.ExtractLastErrorLine(hwErrTail.String()),
+		)
 	}
 
 	sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	singleArgs := BuildSingleProcessFilmstripArgs(filePath, durationSec, numTiles, tileW, tileH, tmp)
-	err := exec.CommandContext(sctx, ffmpegBin, singleArgs...).Run()
+	singleCmd := exec.CommandContext(sctx, ffmpegBin, singleArgs...)
+	engine.PrepareCommand(singleCmd)
+	singleErrTail := engine.NewTailBuffer(32 * 1024)
+	singleCmd.Stderr = singleErrTail
+	err := singleCmd.Run()
 	cancel()
 	if err == nil {
 		if info, serr := os.Stat(tmp); serr == nil && info.Size() > 0 {
 			if rerr := os.Rename(tmp, outPath); rerr == nil {
+				log.Info("filmstrip built", "file", baseFile, "mode", "cpu_single", "duration_ms", time.Since(start).Milliseconds())
 				return nil
 			}
 		}
 	}
 	_ = os.Remove(tmp)
 	if ctx.Err() != nil {
+		log.Info("filmstrip canceled", "file", baseFile)
 		return ctx.Err()
 	}
+	log.Warn("single-process filmstrip failed; falling back to per-tile capture",
+		"file", baseFile,
+		"stderr_tail", engine.ExtractLastErrorLine(singleErrTail.String()),
+	)
 
 	return buildFilmstripPerTile(ctx, ffmpegBin, filePath, durationSec, numTiles, tileW, tileH, outPath)
 }
@@ -239,7 +265,9 @@ func buildFilmstripPerTile(
 					"-q:v", "6",
 					tilePath,
 				}
-				err := exec.CommandContext(tctx, ffmpegBin, args...).Run()
+				cmd := exec.CommandContext(tctx, ffmpegBin, args...)
+				engine.PrepareCommand(cmd)
+				err := cmd.Run()
 				cancel()
 				if err != nil {
 					continue
@@ -262,9 +290,22 @@ func buildFilmstripPerTile(
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	var okTiles int
+	for _, img := range tiles {
+		if img != nil {
+			okTiles++
+		}
+	}
+	log := pluginapi.LoggerFromContext(ctx).With("component", "preview")
 	strip, ok := assembleFilmstrip(tiles, tileW, tileH)
 	if !ok {
+		log.Error("per-tile filmstrip capture failed", "file", filepath.Base(filePath), "tiles", numTiles)
 		return ErrFrameGrabFailed
+	}
+	if okTiles < numTiles {
+		log.Warn("per-tile filmstrip completed with neighbor fallback", "file", filepath.Base(filePath), "ok_tiles", okTiles, "total_tiles", numTiles)
+	} else {
+		log.Info("filmstrip built", "file", filepath.Base(filePath), "mode", "per_tile", "tiles", numTiles)
 	}
 
 	return writeJPEGAtomic(outPath, strip, 82)
@@ -343,15 +384,23 @@ func GrabFrame(ctx context.Context, ffmpegBin, filePath string, sec float64, wid
 		tmp,
 	}
 	cmd := exec.CommandContext(tctx, ffmpegBin, args...)
+	engine.PrepareCommand(cmd)
+	errTail := engine.NewTailBuffer(16 * 1024)
+	cmd.Stderr = errTail
 	if err := cmd.Run(); err != nil {
 		_ = os.Remove(tmp)
-		return fmt.Errorf("%w: %v", ErrFrameGrabFailed, err)
+		msg := engine.ExtractLastErrorLine(errTail.String())
+		if msg == "" {
+			msg = pluginapi.RedactString(err.Error())
+		}
+		return fmt.Errorf("%w: %s", ErrFrameGrabFailed, msg)
 	}
 	return os.Rename(tmp, outPath)
 }
 
-// SaveHDFrame extracts a full-resolution PNG/JPG frame at sec into outPath.
+// SaveHDFrame extracts a full-resolution PNG/JPG frame at sec atomically into outPath.
 func SaveHDFrame(ctx context.Context, ffmpegBin, filePath string, sec float64, outPath string) error {
+	log := pluginapi.LoggerFromContext(ctx).With("component", "preview")
 	if strings.TrimSpace(ffmpegBin) == "" {
 		return errors.New("ffmpeg executable is missing")
 	}
@@ -365,18 +414,38 @@ func SaveHDFrame(ctx context.Context, ffmpegBin, filePath string, sec float64, o
 	tctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
+	ext := filepath.Ext(outPath)
+	if ext == "" {
+		ext = ".png"
+		outPath += ext
+	}
+	tmp := strings.TrimSuffix(outPath, ext) + ".tmp" + ext
 	args := []string{
 		"-nostdin", "-y",
 		"-ss", fmt.Sprintf("%.3f", sec),
 		"-i", filePath,
 		"-frames:v", "1",
 		"-q:v", "2",
-		outPath,
+		tmp,
 	}
 	cmd := exec.CommandContext(tctx, ffmpegBin, args...)
+	engine.PrepareCommand(cmd)
+	errTail := engine.NewTailBuffer(16 * 1024)
+	cmd.Stderr = errTail
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%w: %v", ErrFrameGrabFailed, err)
+		_ = os.Remove(tmp)
+		msg := engine.ExtractLastErrorLine(errTail.String())
+		if msg == "" {
+			msg = pluginapi.RedactString(err.Error())
+		}
+		log.Error("HD frame snapshot failed", "file", filepath.Base(filePath), "err", msg)
+		return fmt.Errorf("%w: %s", ErrFrameGrabFailed, msg)
 	}
+	if err := os.Rename(tmp, outPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	log.Info("HD frame snapshot saved", "output", filepath.Base(outPath), "sec", fmt.Sprintf("%.2f", sec))
 	return nil
 }
 

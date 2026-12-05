@@ -7,12 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
 var (
@@ -76,10 +80,10 @@ func (p *MediaProbe) HasAudio() bool {
 	return p != nil && len(p.AudioStreams) > 0
 }
 
-// ValidateInputFile checks that path is non-empty, safe from flag injection, and an existing regular file.
+// ValidateInputFile checks that path is non-empty, safe from flag/concat injection, and an existing regular file.
 func ValidateInputFile(path string) (string, int64, error) {
 	clean := strings.TrimSpace(path)
-	if clean == "" || strings.HasPrefix(clean, "-") {
+	if clean == "" || strings.HasPrefix(clean, "-") || strings.ContainsAny(clean, "\r\n") {
 		return "", 0, ErrInvalidInputPath
 	}
 	clean = filepath.Clean(clean)
@@ -92,14 +96,20 @@ func ValidateInputFile(path string) (string, int64, error) {
 
 // ProbeMedia inspects a media file using ffprobe JSON output, falling back to ffmpeg -i stderr parsing.
 func ProbeMedia(ctx context.Context, ffprobeBin, ffmpegBin, filePath string) (*MediaProbe, error) {
+	log := pluginapi.LoggerFromContext(ctx).With("component", "probe")
 	cleanPath, sizeBytes, err := ValidateInputFile(filePath)
 	if err != nil {
+		log.Warn("probe input validation failed", "err", err.Error())
 		return nil, err
 	}
 
+	baseName := filepath.Base(cleanPath)
+	start := time.Now()
+	log.Debug("probe started", "file", baseName, "size_bytes", sizeBytes)
+
 	if strings.TrimSpace(ffprobeBin) != "" {
 		args := []string{
-			"-v", "quiet",
+			"-v", "error",
 			"-print_format", "json",
 			"-show_format",
 			"-show_streams",
@@ -107,32 +117,107 @@ func ProbeMedia(ctx context.Context, ffprobeBin, ffmpegBin, filePath string) (*M
 			"--", cleanPath,
 		}
 		cmd := exec.CommandContext(ctx, ffprobeBin, args...)
-		prepareCommand(cmd)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err == nil && stdout.Len() > 0 {
-			if probe, perr := ParseFFprobeJSON(stdout.Bytes(), cleanPath, sizeBytes); perr == nil {
+		PrepareCommand(cmd)
+		var stdout bytes.Buffer
+		stderrTail := NewTailBuffer(64 * 1024)
+		cmd.Stdout = &limitedWriter{w: &stdout, max: 8 << 20}
+		cmd.Stderr = stderrTail
+		runErr := cmd.Run()
+		if ctx.Err() != nil {
+			log.Info("probe canceled", "file", baseName, "engine", "ffprobe")
+			return nil, ctx.Err()
+		}
+		if runErr == nil && stdout.Len() > 0 {
+			probe, perr := ParseFFprobeJSON(stdout.Bytes(), cleanPath, sizeBytes)
+			if perr == nil {
+				logProbeSummary(log, "ffprobe", baseName, probe, time.Since(start))
 				return probe, nil
 			}
+			log.Warn("ffprobe JSON parse failed; falling back to ffmpeg -i",
+				"file", baseName,
+				"err", pluginapi.RedactString(perr.Error()),
+			)
+		} else if runErr != nil {
+			log.Warn("ffprobe failed; falling back to ffmpeg -i",
+				"file", baseName,
+				"err", pluginapi.RedactString(runErr.Error()),
+				"stderr_tail", ExtractLastErrorLine(stderrTail.String()),
+			)
 		}
 	}
 
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if strings.TrimSpace(ffmpegBin) == "" {
+		log.Error("probe failed: missing ffmpeg", "file", baseName)
 		return nil, ErrMissingFFmpeg
 	}
 
 	cmd := exec.CommandContext(ctx, ffmpegBin, "-hide_banner", "-nostdin", "-i", cleanPath)
-	prepareCommand(cmd)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	PrepareCommand(cmd)
+	stderrTail := NewTailBuffer(256 * 1024)
+	cmd.Stdout = io.Discard
+	cmd.Stderr = stderrTail
 	_ = cmd.Run() // ffmpeg -i without output exits 1 while printing stream info to stderr
+	if ctx.Err() != nil {
+		log.Info("probe canceled", "file", baseName, "engine", "ffmpeg")
+		return nil, ctx.Err()
+	}
 
-	probe, err := ParseFFmpegStderrProbe(stderr.String(), cleanPath, sizeBytes)
+	probe, err := ParseFFmpegStderrProbe(stderrTail.String(), cleanPath, sizeBytes)
 	if err != nil {
+		log.Error("probe failed",
+			"file", baseName,
+			"engine", "ffmpeg",
+			"err", pluginapi.RedactString(err.Error()),
+			"stderr_tail", ExtractLastErrorLine(stderrTail.String()),
+		)
 		return nil, err
 	}
+	logProbeSummary(log, "ffmpeg", baseName, probe, time.Since(start))
 	return probe, nil
+}
+
+type limitedWriter struct {
+	w   io.Writer
+	max int
+	n   int
+}
+
+func (lw *limitedWriter) Write(p []byte) (int, error) {
+	if lw.n < lw.max {
+		rem := lw.max - lw.n
+		chunk := p
+		if len(chunk) > rem {
+			chunk = chunk[:rem]
+		}
+		_, _ = lw.w.Write(chunk)
+		lw.n += len(chunk)
+	}
+	return len(p), nil
+}
+
+func logProbeSummary(log interface{ Info(string, ...any) }, engineName, file string, probe *MediaProbe, elapsed time.Duration) {
+	attrs := []any{
+		"file", file,
+		"engine", engineName,
+		"format", probe.FormatName,
+		"duration_s", fmt.Sprintf("%.2f", probe.DurationSec),
+		"video_streams", len(probe.VideoStreams),
+		"audio_streams", len(probe.AudioStreams),
+		"sub_streams", len(probe.SubStreams),
+		"chapters", len(probe.Chapters),
+		"duration_ms", elapsed.Milliseconds(),
+	}
+	if probe.HasVideo() {
+		vs := probe.VideoStreams[0]
+		attrs = append(attrs, "vcodec", vs.Codec, "dims", fmt.Sprintf("%dx%d", vs.Width, vs.Height))
+	}
+	if probe.HasAudio() {
+		attrs = append(attrs, "acodec", probe.AudioStreams[0].Codec)
+	}
+	log.Info("probe completed", attrs...)
 }
 
 // ParseFFprobeJSON decodes ffprobe -show_format -show_streams -show_chapters JSON output.
@@ -159,6 +244,9 @@ func ParseFFprobeJSON(data []byte, filePath string, sizeBytes int64) (*MediaProb
 			ChannelLayout string            `json:"channel_layout"`
 			BitRate       string            `json:"bit_rate"`
 			Tags          map[string]string `json:"tags"`
+			Disposition   struct {
+				AttachedPic int `json:"attached_pic"`
+			} `json:"disposition"`
 		} `json:"streams"`
 		Chapters []struct {
 			ID        int               `json:"id"`
@@ -192,6 +280,9 @@ func ParseFFprobeJSON(data []byte, filePath string, sizeBytes int64) (*MediaProb
 
 		switch st.CodecType {
 		case "video":
+			if st.Disposition.AttachedPic == 1 {
+				continue
+			}
 			fps := parseFraction(st.AvgFrameRate)
 			if fps <= 0 {
 				fps = parseFraction(st.RFrameRate)
@@ -255,6 +346,7 @@ var (
 	reStreamLine = regexp.MustCompile(`Stream\s+#\d+:(\d+)(?:\(([^)]+)\))?[^:]*:\s*(Video|Audio|Subtitle):\s*(.+)`)
 	reDims       = regexp.MustCompile(`\b(\d{2,5})x(\d{2,5})\b`)
 	reFPS        = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*fps\b`)
+	reTBR        = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*tbr\b`)
 	reSampleRate = regexp.MustCompile(`\b(\d{4,6})\s*Hz\b`)
 	reChapter    = regexp.MustCompile(`Chapter\s+#\d+:(\d+):\s*start\s*(\d+(?:\.\d+)?),\s*end\s*(\d+(?:\.\d+)?)`)
 )
@@ -299,6 +391,8 @@ func ParseFFmpegStderrProbe(stderrText, filePath string, sizeBytes int64) (*Medi
 				var fps float64
 				if fm := reFPS.FindStringSubmatch(rest); len(fm) == 2 {
 					fps, _ = strconv.ParseFloat(fm[1], 64)
+				} else if tm := reTBR.FindStringSubmatch(rest); len(tm) == 2 {
+					fps, _ = strconv.ParseFloat(tm[1], 64)
 				}
 				probe.VideoStreams = append(probe.VideoStreams, VideoStreamInfo{
 					Index:  idx,
@@ -313,10 +407,17 @@ func ParseFFmpegStderrProbe(stderrText, filePath string, sizeBytes int64) (*Medi
 					sr, _ = strconv.Atoi(sm[1])
 				}
 				ch := 2
-				if strings.Contains(rest, "mono") {
+				switch {
+				case strings.Contains(rest, "mono"):
 					ch = 1
-				} else if strings.Contains(rest, "5.1") {
+				case strings.Contains(rest, "7.1"):
+					ch = 8
+				case strings.Contains(rest, "5.1"):
 					ch = 6
+				case strings.Contains(rest, "quad"):
+					ch = 4
+				case strings.Contains(rest, "2.1"):
+					ch = 3
 				}
 				probe.AudioStreams = append(probe.AudioStreams, AudioStreamInfo{
 					Index:      idx,

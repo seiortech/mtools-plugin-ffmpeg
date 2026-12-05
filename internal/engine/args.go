@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 )
 
@@ -21,6 +20,7 @@ var (
 	ErrInvalidTargetSize         = errors.New("target file size is too small for the selected duration")
 	ErrUnsupportedCodecContainer = errors.New("selected codec is incompatible with the chosen container")
 	ErrNoInputFiles              = errors.New("select at least one media file first")
+	ErrNoVideoStream             = errors.New("selected media file has no video stream")
 )
 
 type ClipSegment struct {
@@ -209,7 +209,15 @@ func buildConvertPlan(spec JobSpec, probe *MediaProbe, outDir string) (CommandPl
 		args = append(args, "-vn")
 		args = appendAudioArgs(args, container, opts)
 	} else if vcodec == "copy" {
-		args = append(args, "-c", "copy")
+		args = append(args, "-c:v", "copy")
+		if opts.MuteAudio {
+			args = append(args, "-an")
+		} else {
+			args = appendAudioArgs(args, container, opts)
+		}
+		if container == "mp4" || container == "mov" {
+			args = append(args, "-movflags", "+faststart")
+		}
 	} else {
 		effCodec, _ := MapVideoEncoder(vcodec, spec.HW)
 		abr := opts.AudioBitrateK
@@ -301,6 +309,14 @@ func buildTrimPlan(spec JobSpec, probe *MediaProbe, outDir string) (CommandPlan,
 		segments = []ClipSegment{{ID: "1", Title: "trim", StartSec: spec.StartSec, EndSec: spec.EndSec}}
 	}
 
+	isAudioOnly := IsAudioOnlyContainer(container) || (probe != nil && !probe.HasVideo())
+	if !opts.LosslessCut && !isAudioOnly {
+		vcodec := nonEmpty(opts.VideoCodec, "libx264")
+		if warn, ok := ValidateCodecContainer(container, vcodec, opts.AudioCodec); !ok {
+			return CommandPlan{}, fmt.Errorf("%w: %s", ErrUnsupportedCodecContainer, warn)
+		}
+	}
+
 	var steps []CommandStep
 	for i, seg := range segments {
 		if seg.EndSec <= seg.StartSec {
@@ -313,7 +329,7 @@ func buildTrimPlan(spec JobSpec, probe *MediaProbe, outDir string) (CommandPlan,
 		finalOut := filepath.Join(outDir, baseNameNoExt(inPath)+suffix+"."+container)
 		tempOut := tempPathFor(finalOut)
 		args := []string{"-nostdin", "-y", "-hide_banner", "-progress", "pipe:1"}
-		if !opts.LosslessCut {
+		if !opts.LosslessCut && !isAudioOnly {
 			args = append(args, DecodeInputPrefix(spec.HW)...)
 		}
 		args = append(args,
@@ -322,12 +338,21 @@ func buildTrimPlan(spec JobSpec, probe *MediaProbe, outDir string) (CommandPlan,
 			"-i", inPath,
 		)
 		if opts.LosslessCut {
-			args = append(args, "-c", "copy")
+			args = append(args, "-c", "copy", "-avoid_negative_ts", "make_zero")
+		} else if isAudioOnly {
+			if IsAudioOnlyContainer(container) {
+				args = append(args, "-vn")
+			}
+			args = appendAudioArgs(args, container, opts)
 		} else {
 			vcodec := nonEmpty(opts.VideoCodec, "libx264")
 			effCodec, _ := MapVideoEncoder(vcodec, spec.HW)
-			args = AppendVideoEncoderArgs(args, effCodec, container, maxInt(opts.CRF, 20), opts.EncoderPreset, 0, 0, 0, 0, spec.HW)
-			args = appendAudioArgs(args, container, opts)
+			args = AppendVideoEncoderArgs(args, effCodec, container, defaultCRF(opts.CRF, 20), opts.EncoderPreset, 0, 0, 0, 0, spec.HW)
+			if opts.MuteAudio {
+				args = append(args, "-an")
+			} else {
+				args = appendAudioArgs(args, container, opts)
+			}
 		}
 		if container == "mp4" || container == "mov" {
 			args = append(args, "-movflags", "+faststart")
@@ -377,7 +402,21 @@ func buildStreamsPlan(spec JobSpec, probe *MediaProbe, outDir string) (CommandPl
 		if vcodec == "copy" {
 			vcodec = "libx264"
 		}
-		args = append(args, "-vf", "subtitles="+escapeFilterPath(opts.ExternalSubPath), "-c:v", vcodec, "-crf", strconv.Itoa(maxInt(opts.CRF, 21)), "-pix_fmt", "yuv420p")
+		effCodec, _ := MapVideoEncoder(vcodec, spec.HW)
+		subFilter := "subtitles=" + escapeFilterPath(opts.ExternalSubPath)
+		encArgs := AppendVideoEncoderArgs(nil, effCodec, container, defaultCRF(opts.CRF, 21), opts.EncoderPreset, 0, 0, 0, 0, spec.HW)
+		vfInjected := false
+		for i := 0; i < len(encArgs); i++ {
+			if encArgs[i] == "-vf" && i+1 < len(encArgs) {
+				encArgs[i+1] = subFilter + "," + encArgs[i+1]
+				vfInjected = true
+				break
+			}
+		}
+		if !vfInjected {
+			args = append(args, "-vf", subFilter)
+		}
+		args = append(args, encArgs...)
 	} else {
 		args = append(args, "-c:v", "copy")
 	}
@@ -422,16 +461,26 @@ func buildStreamsPlan(spec JobSpec, probe *MediaProbe, outDir string) (CommandPl
 				subInputIdx = 2
 			}
 			args = append(args, "-map", fmt.Sprintf("%d:0", subInputIdx))
-			if container == "mp4" || container == "mov" {
+			switch container {
+			case "mp4", "mov":
 				args = append(args, "-c:s", "mov_text")
-			} else {
+			case "webm":
+				args = append(args, "-c:s", "webvtt")
+			case "mkv":
+				args = append(args, "-c:s", "copy")
+			default:
 				args = append(args, "-c:s", "srt")
 			}
 		}
 	case "burn":
 		args = append(args, "-sn")
 	default:
-		args = append(args, "-map", "0:s?", "-c:s", "copy")
+		args = append(args, "-map", "0:s?")
+		if container == "mp4" || container == "mov" {
+			args = append(args, "-c:s", "mov_text")
+		} else {
+			args = append(args, "-c:s", "copy")
+		}
 	}
 
 	// Metadata
@@ -448,6 +497,9 @@ func buildStreamsPlan(spec JobSpec, probe *MediaProbe, outDir string) (CommandPl
 		args = append(args, "-metadata", "comment="+c)
 	}
 
+	if container == "mp4" || container == "mov" {
+		args = append(args, "-movflags", "+faststart")
+	}
 	args = append(args, tempOut)
 	return CommandPlan{
 		Steps:   []CommandStep{{Args: args, TempOutput: tempOut, FinalOutput: finalOut, DurationSec: dur}},
@@ -456,6 +508,9 @@ func buildStreamsPlan(spec JobSpec, probe *MediaProbe, outDir string) (CommandPl
 }
 
 func buildFramesPlan(spec JobSpec, probe *MediaProbe, outDir string) (CommandPlan, error) {
+	if probe != nil && !probe.HasVideo() && probe.HasAudio() {
+		return CommandPlan{}, ErrNoVideoStream
+	}
 	opts := spec.Opts
 	inPath := spec.InputPaths[0]
 	base := baseNameNoExt(inPath)
@@ -549,6 +604,15 @@ func appendAudioArgs(args []string, container string, opts TranscodeOptions) []s
 	switch container {
 	case "mp3":
 		return append(args, "-c:a", "libmp3lame", "-b:a", fmt.Sprintf("%dk", abr))
+	case "m4a":
+		ac := nonEmpty(opts.AudioCodec, "aac")
+		if ac == "copy" {
+			return append(args, "-c:a", "copy")
+		}
+		if ac == "flac" {
+			return append(args, "-c:a", "flac")
+		}
+		return append(args, "-c:a", ac, "-b:a", fmt.Sprintf("%dk", abr))
 	case "flac":
 		return append(args, "-c:a", "flac")
 	case "wav":
@@ -559,6 +623,9 @@ func appendAudioArgs(args []string, container string, opts TranscodeOptions) []s
 		ac := nonEmpty(opts.AudioCodec, "aac")
 		if ac == "copy" {
 			return append(args, "-c:a", "copy")
+		}
+		if ac == "flac" || ac == "pcm_s16le" {
+			return append(args, "-c:a", ac)
 		}
 		return append(args, "-c:a", ac, "-b:a", fmt.Sprintf("%dk", abr))
 	}
@@ -626,7 +693,18 @@ func escapeFilterPath(p string) string {
 	s := strings.ReplaceAll(p, `\`, `/`)
 	s = strings.ReplaceAll(s, `:`, `\:`)
 	s = strings.ReplaceAll(s, `'`, `\'`)
+	s = strings.ReplaceAll(s, `[`, `\[`)
+	s = strings.ReplaceAll(s, `]`, `\]`)
+	s = strings.ReplaceAll(s, `,`, `\,`)
+	s = strings.ReplaceAll(s, `;`, `\;`)
 	return s
+}
+
+func defaultCRF(crf, fallback int) int {
+	if crf <= 0 {
+		return fallback
+	}
+	return crf
 }
 
 func clampInt(v, def, minV, maxV int) int {

@@ -1,6 +1,12 @@
 package engine
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestParseFFprobeJSON(t *testing.T) {
 	raw := []byte(`{
@@ -59,5 +65,40 @@ Input #0, matroska,webm, from '/tmp/clip.mkv':
 	}
 	if len(p.Chapters) != 1 {
 		t.Fatalf("expected 1 chapter, got %d", len(p.Chapters))
+	}
+}
+
+func TestParseFFprobeJSONSkipsAttachedPicAndValidateInput(t *testing.T) {
+	raw := []byte(`{
+		"format": {"format_name": "mp3", "duration": "180.0", "size": "4000000", "bit_rate": "320000"},
+		"streams": [
+			{"index": 0, "codec_type": "audio", "codec_name": "mp3", "sample_rate": "44100", "channels": 2},
+			{"index": 1, "codec_type": "video", "codec_name": "mjpeg", "width": 500, "height": 500, "disposition": {"attached_pic": 1}}
+		]
+	}`)
+	p, err := ParseFFprobeJSON(raw, "/tmp/song.mp3", 4000000)
+	if err != nil {
+		t.Fatalf("ParseFFprobeJSON: %v", err)
+	}
+	if p.HasVideo() {
+		t.Fatalf("expected attached_pic stream to be skipped, got %+v", p.VideoStreams)
+	}
+	if !p.HasAudio() {
+		t.Fatalf("expected audio stream")
+	}
+
+	if _, _, err := ValidateInputFile("/tmp/bad\nfile.mp4"); !errors.Is(err, ErrInvalidInputPath) {
+		t.Fatalf("expected newline path to be rejected, got %v", err)
+	}
+
+	tmp := t.TempDir()
+	f := filepath.Join(tmp, "a.mp4")
+	if err := os.WriteFile(f, []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ProbeMedia(ctx, "", "/bin/sh", f); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled ctx error, got %v", err)
 	}
 }

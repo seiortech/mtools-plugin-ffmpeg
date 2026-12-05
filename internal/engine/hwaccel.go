@@ -5,12 +5,15 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
 const (
@@ -29,9 +32,10 @@ const (
 
 // HWCapabilities holds the hardware acceleration decoders and encoders reported by ffmpeg.
 type HWCapabilities struct {
-	Accels   map[string]bool
-	Encoders map[string]bool
-	VAAPIDev string
+	Accels      map[string]bool
+	Encoders    map[string]bool
+	VAAPIDev    string
+	VAAPIProbed bool
 }
 
 // HWPlan describes the resolved hardware decode and encode configuration for FFmpeg commands.
@@ -101,6 +105,7 @@ func ParseEncodersOutput(out string) map[string]bool {
 
 // ProbeHWCapabilities inspects ffmpeg -hwaccels and -encoders with a bounded timeout.
 func ProbeHWCapabilities(ctx context.Context, ffmpegBin string) HWCapabilities {
+	log := pluginapi.LoggerFromContext(ctx).With("component", "hwaccel")
 	caps := HWCapabilities{
 		Accels:   make(map[string]bool),
 		Encoders: make(map[string]bool),
@@ -113,28 +118,52 @@ func ProbeHWCapabilities(ctx context.Context, ffmpegBin string) HWCapabilities {
 	defer cancel()
 
 	var hwOut bytes.Buffer
+	hwErr := NewTailBuffer(16 * 1024)
 	hwCmd := exec.CommandContext(pctx, ffmpegBin, "-hide_banner", "-hwaccels")
-	prepareCommand(hwCmd)
-	hwCmd.Stdout = &hwOut
+	PrepareCommand(hwCmd)
+	hwCmd.Stdout = &limitedWriter{w: &hwOut, max: 512 * 1024}
+	hwCmd.Stderr = hwErr
 	if err := hwCmd.Run(); err == nil {
 		caps.Accels = ParseHWAccelsOutput(hwOut.String())
+	} else {
+		log.Warn("ffmpeg -hwaccels probe failed", "err", pluginapi.RedactString(err.Error()), "stderr_tail", ExtractLastErrorLine(hwErr.String()))
 	}
 
 	var encOut bytes.Buffer
+	encErr := NewTailBuffer(16 * 1024)
 	encCmd := exec.CommandContext(pctx, ffmpegBin, "-hide_banner", "-encoders")
-	prepareCommand(encCmd)
-	encCmd.Stdout = &encOut
+	PrepareCommand(encCmd)
+	encCmd.Stdout = &limitedWriter{w: &encOut, max: 2 << 20}
+	encCmd.Stderr = encErr
 	if err := encCmd.Run(); err == nil {
 		caps.Encoders = ParseEncodersOutput(encOut.String())
+	} else {
+		log.Warn("ffmpeg -encoders probe failed", "err", pluginapi.RedactString(err.Error()), "stderr_tail", ExtractLastErrorLine(encErr.String()))
 	}
 
-	if runtime.GOOS == "linux" && caps.Accels["vaapi"] {
-		if _, err := os.Stat("/dev/dri/renderD128"); err == nil {
-			caps.VAAPIDev = "/dev/dri/renderD128"
+	if runtime.GOOS == "linux" {
+		caps.VAAPIProbed = true
+		if caps.Accels["vaapi"] {
+			for _, dev := range []string{"/dev/dri/renderD128", "/dev/dri/renderD129", "/dev/dri/renderD130", "/dev/dri/renderD131"} {
+				if _, err := os.Stat(dev); err == nil {
+					caps.VAAPIDev = dev
+					break
+				}
+			}
+			if caps.VAAPIDev == "" {
+				log.Debug("vaapi listed by ffmpeg but no /dev/dri/renderD128..131 device found")
+			}
 		}
 	}
+	log.Debug("hardware capabilities probed",
+		"accels", len(caps.Accels),
+		"encoders", len(caps.Encoders),
+		"vaapi_dev", caps.VAAPIDev,
+	)
 	return caps
 }
+
+var _ io.Writer = (*TailBuffer)(nil)
 
 // ResolveHWPlan selects the best decode/encode hardware configuration for the OS, user settings, and probed FFmpeg capabilities.
 func ResolveHWPlan(mode, backend string, caps HWCapabilities, goos string) HWPlan {
@@ -298,7 +327,7 @@ func resolveSingleBackend(mode, backend string, caps HWCapabilities, goos string
 			return HWPlan{}, false
 		}
 		dev := caps.VAAPIDev
-		if dev == "" && caps.Accels["vaapi"] {
+		if dev == "" && !caps.VAAPIProbed && caps.Accels["vaapi"] {
 			dev = "/dev/dri/renderD128"
 		}
 		if caps.Accels["vaapi"] && dev != "" {
@@ -413,7 +442,7 @@ func AppendVideoEncoderArgs(
 
 	var vfParts []string
 	if scaleHeight > 0 {
-		vfParts = append(vfParts, fmt.Sprintf("scale=-2:min(ih\\,%d)", scaleHeight))
+		vfParts = append(vfParts, fmt.Sprintf("scale=-2:trunc(min(ih\\,%d)/2)*2", scaleHeight))
 	}
 	if isVAAPI {
 		vfParts = append(vfParts, "format=nv12", "hwupload")
@@ -506,16 +535,22 @@ func AppendVideoEncoderArgs(
 		} else {
 			args = append(args, "-qp", strconv.Itoa(crf))
 		}
+		if codec == "hevc_vaapi" && (container == "mp4" || container == "mov") {
+			args = append(args, "-tag:v", "hvc1")
+		}
 		return args
 
 	default:
+		if codec == "prores_ks" {
+			return append(args, "-profile:v", "2", "-pix_fmt", "yuv422p10le")
+		}
 		if codec == "libx264" || codec == "libx265" {
 			args = append(args, "-pix_fmt", "yuv420p")
 			if encoderPreset != "" {
 				args = append(args, "-preset", encoderPreset)
 			}
 		}
-		if codec == "libx265" && container == "mp4" {
+		if codec == "libx265" && (container == "mp4" || container == "mov") {
 			args = append(args, "-tag:v", "hvc1")
 		}
 		if bitrateKbps > 0 {
