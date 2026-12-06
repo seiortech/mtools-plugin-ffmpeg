@@ -36,13 +36,13 @@ var ConvertPresets = []Preset{
 	},
 	{
 		ID:          "audio_mp3",
-		Label:       "Audio MP3",
+		Label:       "MP3",
 		Tag:         "MP3 · 320 kbps",
 		Description: "Extract high-bitrate stereo MP3 audio track.",
 	},
 	{
 		ID:          "audio_flac",
-		Label:       "Lossless FLAC",
+		Label:       "FLAC",
 		Tag:         "FLAC · Uncompressed",
 		Description: "Extract bit-perfect archival audio with zero loss.",
 	},

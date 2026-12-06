@@ -14,9 +14,14 @@ import (
 	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
-func sampleVideoProbe() *engine.MediaProbe {
+func sampleTestPath(t *testing.T, name string) string {
+	t.Helper()
+	return filepath.Join(t.TempDir(), name)
+}
+
+func sampleVideoProbe(path string) *engine.MediaProbe {
 	return &engine.MediaProbe{
-		Path:        "/tmp/demo.mp4",
+		Path:        path,
 		DurationSec: 120,
 		SizeBytes:   25 * 1024 * 1024,
 		VideoStreams: []engine.VideoStreamInfo{
@@ -44,12 +49,14 @@ func TestRenderTreeAllStatesValid(t *testing.T) {
 		t.Fatalf("empty/missing-ffmpeg tree invalid: %v", err)
 	}
 
-	// 2. Loaded video across all 4 modes + all sub-tabs
+	// 2. Loaded video across all 4 modes + disclosures
+	demoPath := sampleTestPath(t, "demo.mp4")
+	demo2Path := sampleTestPath(t, "demo2.mkv")
 	s.HasFFmpeg = true
 	for _, mode := range []string{engine.ModeConvert, engine.ModeTrim, engine.ModeStreams, engine.ModeFrames} {
 		ms := s.SessionFor(mode)
-		ms.InputFiles = []string{"/tmp/demo.mp4", "/tmp/demo2.mkv"}
-		ms.Probe = sampleVideoProbe()
+		ms.InputFiles = []string{demoPath, demo2Path}
+		ms.Probe = sampleVideoProbe(demoPath)
 		ms.PreviewLoaded = true
 		ms.PosterAsset = "ff_poster_1.jpg"
 		ms.StripAsset = "ff_strip_1.jpg"
@@ -69,40 +76,51 @@ func TestRenderTreeAllStatesValid(t *testing.T) {
 		if err := tr.Validate(); err != nil {
 			t.Fatalf("mode %s tree invalid: %v", mode, err)
 		}
+		if _, ok := findNodeByID(tr.Root, "rail_footer"); !ok {
+			t.Fatalf("mode %s missing pinned rail_footer", mode)
+		}
+		if _, ok := findNodeByID(tr.Root, "output_dir_picker"); !ok {
+			t.Fatalf("mode %s missing output_dir_picker in footer", mode)
+		}
+		topBar, _ := findNodeByID(tr.Root, "top_bar")
+		if _, ok := findNodeByID(topBar, "btn_export"); ok {
+			t.Fatalf("mode %s must not duplicate btn_export in top_bar while rail is expanded", mode)
+		}
 	}
 
 	s.Mode = engine.ModeConvert
+	s.FilesExpanded = true
+	s.ConvertShowAdvanced = true
 	s.ShowCmdPreview = true
-	for _, sub := range []string{"presets", "format", "quality", "output"} {
-		s.ConvertSubTab = sub
-		tr := RenderTree(s)
-		tr.Rev = rev
-		rev++
-		if err := tr.Validate(); err != nil {
-			t.Fatalf("convert subtab %s tree invalid: %v", sub, err)
-		}
+	tr := RenderTree(s)
+	tr.Rev = rev
+	rev++
+	if err := tr.Validate(); err != nil {
+		t.Fatalf("convert expanded disclosures tree invalid: %v", err)
+	}
+	if _, ok := findNodeByID(tr.Root, "conv_vcodec"); !ok {
+		t.Fatalf("expected conv_vcodec when ConvertShowAdvanced=true")
 	}
 
 	s.Mode = engine.ModeStreams
-	for _, sub := range []string{"audio", "subtitles", "metadata"} {
-		s.StreamsSubTab = sub
-		tr := RenderTree(s)
-		tr.Rev = rev
-		rev++
-		if err := tr.Validate(); err != nil {
-			t.Fatalf("streams subtab %s tree invalid: %v", sub, err)
-		}
+	s.StreamsShowMetadata = true
+	tr = RenderTree(s)
+	tr.Rev = rev
+	rev++
+	if err := tr.Validate(); err != nil {
+		t.Fatalf("streams expanded metadata tree invalid: %v", err)
+	}
+	if _, ok := findNodeByID(tr.Root, "st_meta_title"); !ok {
+		t.Fatalf("expected st_meta_title when StreamsShowMetadata=true")
 	}
 
-	// 3. Files, Queue, Collapsed Rail, Playing, Ended, Proxy, Fullscreen
-	for _, tab := range []string{"files", "queue"} {
-		s.ActiveTab = tab
-		tr := RenderTree(s)
-		tr.Rev = rev
-		rev++
-		if err := tr.Validate(); err != nil {
-			t.Fatalf("sidebar tab %s tree invalid: %v", tab, err)
-		}
+	// 3. Queue tab, Collapsed Rail, Playing, Proxy, Fullscreen
+	s.ActiveTab = "queue"
+	tr = RenderTree(s)
+	tr.Rev = rev
+	rev++
+	if err := tr.Validate(); err != nil {
+		t.Fatalf("sidebar tab queue tree invalid: %v", err)
 	}
 
 	s.ActiveTab = "inspector"
@@ -113,18 +131,30 @@ func TestRenderTreeAllStatesValid(t *testing.T) {
 	trimMS.LoopSelection = true
 	trimMS.ProxyAsset = "ff_proxy_1.mp4"
 	s.FullscreenOpen = true
-	tr := RenderTree(s)
+	tr = RenderTree(s)
 	tr.Rev = rev
 	rev++
 	if err := tr.Validate(); err != nil {
 		t.Fatalf("fullscreen/collapsed/proxy tree invalid: %v", err)
+	}
+	topBar, _ := findNodeByID(tr.Root, "top_bar")
+	if _, ok := findNodeByID(topBar, "btn_export"); !ok {
+		t.Fatalf("expected btn_export in top_bar when RailCollapsed=true")
+	}
+	fsDlg, ok := findNodeByID(tr.Root, "fs_dialog")
+	if !ok {
+		t.Fatalf("expected fs_dialog when FullscreenOpen=true")
+	}
+	fsProps, err := pluginapi.DecodeProps[pluginapi.UIDialogProps](fsDlg)
+	if err != nil || fsProps.Blocking {
+		t.Fatalf("expected non-blocking fs_dialog, got blocking=%v err=%v", fsProps.Blocking, err)
 	}
 
 	// 4. Audio-only media
 	s.FullscreenOpen = false
 	s.RailCollapsed = false
 	trimMS.Probe = &engine.MediaProbe{
-		Path:         "/tmp/song.mp3",
+		Path:         sampleTestPath(t, "song.mp3"),
 		DurationSec:  180,
 		SizeBytes:    4 * 1024 * 1024,
 		AudioStreams: []engine.AudioStreamInfo{{Index: 0, Codec: "mp3", Channels: 2}},
@@ -136,7 +166,7 @@ func TestRenderTreeAllStatesValid(t *testing.T) {
 	}
 
 	// 5. Responsive pane viewports (944x708, 664x648, 484x468, 1364x848)
-	trimMS.Probe = sampleVideoProbe()
+	trimMS.Probe = sampleVideoProbe(demoPath)
 	for _, vp := range [][2]int{{944, 708}, {664, 648}, {484, 468}, {1364, 848}} {
 		s.ViewportW, s.ViewportH = vp[0], vp[1]
 		tr = RenderTree(s)
@@ -156,12 +186,14 @@ func TestStudioTransportAndSidebarEvents(t *testing.T) {
 	app := NewApp(t.TempDir())
 	defer func() { _ = app.Close(context.Background()) }()
 
+	demoPath := sampleTestPath(t, "demo.mp4")
+	demo2Path := sampleTestPath(t, "demo2.mp4")
 	app.mu.Lock()
 	app.state.HasFFmpeg = true
 	app.state.Mode = engine.ModeTrim
 	ms := app.state.SessionFor(engine.ModeTrim)
-	ms.InputFiles = []string{"/tmp/demo.mp4"}
-	ms.Probe = sampleVideoProbe()
+	ms.InputFiles = []string{demoPath, demo2Path}
+	ms.Probe = sampleVideoProbe(demoPath)
 	ms.PreviewLoaded = true
 	ms.StartSec = 5
 	ms.EndSec = 60
@@ -170,7 +202,7 @@ func TestStudioTransportAndSidebarEvents(t *testing.T) {
 	app.mu.Unlock()
 
 	ctx := context.Background()
-	// Play -> Pause -> Step -> Mark IN/OUT -> Timeline click -> Subtab switch
+	// Play -> Pause -> Step -> Mark IN/OUT -> Timeline click -> Disclosures & Stepper
 	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 1, Node: "btn_play_pause", Kind: pluginapi.UIEventClick}, nil)
 	app.mu.Lock()
 	if !ms.IsPlaying || app.state.PlaySeq != 1 {
@@ -181,26 +213,57 @@ func TestStudioTransportAndSidebarEvents(t *testing.T) {
 	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 2, Node: "video_player", Kind: pluginapi.UIEventMedia, Value: "pos=20.500|dur=120.000|playing=1|ended=0|ready=1|err="}, nil)
 	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 3, Node: "btn_mark_in", Kind: pluginapi.UIEventClick}, nil)
 	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 4, Node: "btn_step_fwd", Kind: pluginapi.UIEventClick}, nil)
-	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 5, Node: "conv_subtabs", Kind: pluginapi.UIEventSelect, Value: "format"}, nil)
+	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 5, Node: "btn_conv_adv_toggle", Kind: pluginapi.UIEventClick}, nil)
+	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 6, Node: "btn_files_toggle", Kind: pluginapi.UIEventClick}, nil)
+	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 7, Node: "btn_meta_toggle", Kind: pluginapi.UIEventClick}, nil)
 
 	trackW := ComputeTrackWidth(app.state.ViewportW)
 	clickX := float64(trackW) * 0.5
-	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 6, Node: "trim_canvas", Kind: pluginapi.UIEventClick, Value: "450.0,26.0"}, nil)
+	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 8, Node: "trim_canvas", Kind: pluginapi.UIEventClick, Value: "450.0,26.0"}, nil)
 	_ = clickX
 
 	app.mu.Lock()
-	defer app.mu.Unlock()
 	if ms.StartSec != 20.5 {
+		app.mu.Unlock()
 		t.Fatalf("expected StartSec=20.5 after mark_in, got %v", ms.StartSec)
 	}
 	if ms.IsPlaying {
+		app.mu.Unlock()
 		t.Fatalf("expected step_fwd / trim_canvas click to stay paused")
 	}
 	if ms.PlayheadSec <= 20.5 {
+		app.mu.Unlock()
 		t.Fatalf("expected trim_canvas click to move playhead forward, got %v", ms.PlayheadSec)
 	}
-	if app.state.ConvertSubTab != "format" {
-		t.Fatalf("expected ConvertSubTab=format, got %q", app.state.ConvertSubTab)
+	if !app.state.ConvertShowAdvanced || !app.state.FilesExpanded || !app.state.StreamsShowMetadata {
+		app.mu.Unlock()
+		t.Fatalf("expected disclosure toggles true, got adv=%v files=%v meta=%v",
+			app.state.ConvertShowAdvanced, app.state.FilesExpanded, app.state.StreamsShowMetadata)
+	}
+	app.mu.Unlock()
+
+	// Fullscreen open and close via UIEventClose + Escape
+	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 9, Node: "btn_fullscreen", Kind: pluginapi.UIEventClick}, nil)
+	app.mu.Lock()
+	if !app.state.FullscreenOpen {
+		app.mu.Unlock()
+		t.Fatalf("expected FullscreenOpen=true after btn_fullscreen")
+	}
+	app.mu.Unlock()
+	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 10, Node: "fs_dialog", Kind: pluginapi.UIEventClose}, nil)
+	app.mu.Lock()
+	if app.state.FullscreenOpen {
+		app.mu.Unlock()
+		t.Fatalf("expected FullscreenOpen=false after fs_dialog close")
+	}
+	app.mu.Unlock()
+
+	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 11, Node: "btn_fullscreen", Kind: pluginapi.UIEventClick}, nil)
+	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 12, Node: "root", Kind: pluginapi.UIEventShortcut, Value: "Escape"}, nil)
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	if app.state.FullscreenOpen {
+		t.Fatalf("expected FullscreenOpen=false after Escape shortcut")
 	}
 }
 
@@ -289,12 +352,13 @@ func TestStudioCanvasLayoutAndLoadingModal(t *testing.T) {
 	app := NewApp(t.TempDir())
 	defer func() { _ = app.Close(context.Background()) }()
 
+	demoPath := sampleTestPath(t, "demo.mp4")
 	app.mu.Lock()
 	app.state.HasFFmpeg = true
 	app.state.Mode = engine.ModeTrim
 	ms := app.state.SessionFor(engine.ModeTrim)
-	ms.InputFiles = []string{"/tmp/demo.mp4"}
-	ms.Probe = sampleVideoProbe()
+	ms.InputFiles = []string{demoPath}
+	ms.Probe = sampleVideoProbe(demoPath)
 	ms.PreviewLoaded = true
 	ms.StartSec = 0
 	ms.EndSec = 120
@@ -411,20 +475,21 @@ func TestModeSeparationDeckToggleAndPlayheadClamp(t *testing.T) {
 	}
 
 	// 2. Load Video A in Convert and Video B in Trim & Merge
+	convPath := sampleTestPath(t, "convert_a.mp4")
+	trimPath := sampleTestPath(t, "trim_b.mp4")
+	framesPath := sampleTestPath(t, "frames_c.mp4")
 	app.mu.Lock()
 	app.state.HasFFmpeg = true
 	conv := app.state.SessionFor(engine.ModeConvert)
-	conv.InputFiles = []string{"/tmp/convert_a.mp4"}
-	conv.Probe = sampleVideoProbe()
-	conv.Probe.Path = "/tmp/convert_a.mp4"
+	conv.InputFiles = []string{convPath}
+	conv.Probe = sampleVideoProbe(convPath)
 	conv.PreviewLoaded = true
 	conv.PlayheadSec = 12
 	conv.IsPlaying = true
 
 	trim := app.state.SessionFor(engine.ModeTrim)
-	trim.InputFiles = []string{"/tmp/trim_b.mp4"}
-	trim.Probe = sampleVideoProbe()
-	trim.Probe.Path = "/tmp/trim_b.mp4"
+	trim.InputFiles = []string{trimPath}
+	trim.Probe = sampleVideoProbe(trimPath)
 	trim.PreviewLoaded = true
 	trim.StartSec = 20
 	trim.EndSec = 50
@@ -433,9 +498,8 @@ func TestModeSeparationDeckToggleAndPlayheadClamp(t *testing.T) {
 	trim.EndText = FormatTimestamp(50)
 
 	frames := app.state.SessionFor(engine.ModeFrames)
-	frames.InputFiles = []string{"/tmp/frames_c.mp4"}
-	frames.Probe = sampleVideoProbe()
-	frames.Probe.Path = "/tmp/frames_c.mp4"
+	frames.InputFiles = []string{framesPath}
+	frames.Probe = sampleVideoProbe(framesPath)
 	frames.PreviewLoaded = true
 	frames.StartSec = 10
 	frames.EndSec = 40
@@ -457,7 +521,7 @@ func TestModeSeparationDeckToggleAndPlayheadClamp(t *testing.T) {
 		}
 	}
 
-	// 3. Toggle deck collapse via btn_deck_toggle and expand via btn_top_deck_toggle
+	// 3. Toggle deck collapse and expand via btn_deck_toggle
 	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 2, Node: "btn_deck_toggle", Kind: pluginapi.UIEventClick}, nil)
 	app.mu.Lock()
 	if !app.state.DeckCollapsed {
@@ -480,11 +544,11 @@ func TestModeSeparationDeckToggleAndPlayheadClamp(t *testing.T) {
 		t.Fatalf("collapsed deck must keep btn_deck_toggle")
 	}
 
-	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 3, Node: "btn_top_deck_toggle", Kind: pluginapi.UIEventClick}, nil)
+	_ = app.Event(ctx, pluginapi.UIEvent{Rev: 3, Node: "btn_deck_toggle", Kind: pluginapi.UIEventClick}, nil)
 	app.mu.Lock()
 	if app.state.DeckCollapsed {
 		app.mu.Unlock()
-		t.Fatalf("expected DeckCollapsed=false after btn_top_deck_toggle")
+		t.Fatalf("expected DeckCollapsed=false after second btn_deck_toggle")
 	}
 	app.mu.Unlock()
 
@@ -588,12 +652,14 @@ func TestProgressiveLoadSettingsAndHotReload(t *testing.T) {
 	}
 
 	// 2. When set to trim_only: Convert starts deferred (stage_preview_deferred, no timeline_deck, no video_player).
+	demoPath := sampleTestPath(t, "demo.mp4")
+	trimPath := sampleTestPath(t, "trim.mp4")
 	app.state.VideoPreviewMode = VideoPreviewTrimOnly
 	app.state.HasFFmpeg = true
 	app.state.Mode = engine.ModeConvert
 	conv := app.state.SessionFor(engine.ModeConvert)
-	conv.InputFiles = []string{"/tmp/demo.mp4"}
-	conv.Probe = sampleVideoProbe()
+	conv.InputFiles = []string{demoPath}
+	conv.Probe = sampleVideoProbe(demoPath)
 	conv.PreviewLoaded = false
 	deferredTree := RenderTree(app.state)
 	app.mu.Unlock()
@@ -665,8 +731,8 @@ func TestProgressiveLoadSettingsAndHotReload(t *testing.T) {
 	}
 	app.mu.Lock()
 	trim := app.state.SessionFor(engine.ModeTrim)
-	trim.InputFiles = []string{"/tmp/trim.mp4"}
-	trim.Probe = sampleVideoProbe()
+	trim.InputFiles = []string{trimPath}
+	trim.Probe = sampleVideoProbe(trimPath)
 	trim.PreviewLoaded = true
 	trim.StripAsset = "ff_trim_strip_1.jpg"
 	trim.StartSec = 0
@@ -715,9 +781,9 @@ func TestProgressiveLoadSettingsAndHotReload(t *testing.T) {
 		t.Fatalf("expected PreviewLoaded=true after hot-reloading video_preview=auto")
 	}
 
-	// Switch to Convert Format subtab and verify conv_hw_status renders on hardware_accel="off".
+	// Expand Convert Advanced disclosure and verify conv_hw_status renders on hardware_accel="off".
 	app.state.Mode = engine.ModeConvert
-	app.state.ConvertSubTab = "format"
+	app.state.ConvertShowAdvanced = true
 	app.mu.Unlock()
 	if err := os.WriteFile(settingsPath, []byte(`{"hardware_accel":"off"}`), 0o644); err != nil {
 		t.Fatalf("write hw off settings.json: %v", err)
@@ -727,7 +793,7 @@ func TestProgressiveLoadSettingsAndHotReload(t *testing.T) {
 	hwOffTree := RenderTree(app.state)
 	app.mu.Unlock()
 	if _, ok := findNodeByID(hwOffTree.Root, "conv_hw_status"); !ok {
-		t.Fatalf("expected conv_hw_status in Convert Format subtab")
+		t.Fatalf("expected conv_hw_status in Convert Advanced disclosure")
 	}
 }
 
@@ -762,20 +828,22 @@ func TestFileRemoveBeforeActiveUpdatesIndex(t *testing.T) {
 	app := NewApp(t.TempDir())
 	defer func() { _ = app.Close(context.Background()) }()
 
+	onePath := sampleTestPath(t, "one.mp4")
+	twoPath := sampleTestPath(t, "two.mp4")
+	threePath := sampleTestPath(t, "three.mp4")
 	app.mu.Lock()
 	ms := app.state.SessionFor(engine.ModeConvert)
-	ms.InputFiles = []string{"/tmp/one.mp4", "/tmp/two.mp4", "/tmp/three.mp4"}
+	ms.InputFiles = []string{onePath, twoPath, threePath}
 	ms.ActiveFileIdx = 2
-	ms.Probe = sampleVideoProbe()
-	ms.Probe.Path = "/tmp/three.mp4"
+	ms.Probe = sampleVideoProbe(threePath)
 	app.mu.Unlock()
 
 	_ = app.Event(context.Background(), pluginapi.UIEvent{Rev: 1, Node: "file_remove_0", Kind: pluginapi.UIEventClick}, nil)
 
 	app.mu.Lock()
 	defer app.mu.Unlock()
-	if ms.ActiveFileIdx != 1 || ms.InputFiles[ms.ActiveFileIdx] != "/tmp/three.mp4" {
-		t.Fatalf("expected ActiveFileIdx=1 pointing to /tmp/three.mp4, got idx=%d files=%v", ms.ActiveFileIdx, ms.InputFiles)
+	if ms.ActiveFileIdx != 1 || ms.InputFiles[ms.ActiveFileIdx] != threePath {
+		t.Fatalf("expected ActiveFileIdx=1 pointing to %s, got idx=%d files=%v", threePath, ms.ActiveFileIdx, ms.InputFiles)
 	}
 }
 

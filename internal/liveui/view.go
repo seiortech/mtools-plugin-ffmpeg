@@ -29,23 +29,25 @@ func RenderTree(s State) pluginapi.UITree {
 		))
 	}
 
-	if s.ErrorMsg != "" {
-		rootChildren = append(rootChildren, renderBanner("err_banner", s.ErrorMsg, "danger"))
-	} else if ms.ProbeError != "" {
-		rootChildren = append(rootChildren, renderBanner("probe_err_banner", ms.ProbeError, "danger"))
-	} else if s.StatusMsg != "" {
-		rootChildren = append(rootChildren, renderBanner("status_banner", s.StatusMsg, "field_support"))
+	if s.RailCollapsed {
+		if s.ErrorMsg != "" {
+			rootChildren = append(rootChildren, statusBox("err_banner", "danger", formatErrorBannerMsg(s.ErrorMsg)))
+		} else if ms.ProbeError != "" {
+			rootChildren = append(rootChildren, statusBox("probe_err_banner", "danger", formatErrorBannerMsg(ms.ProbeError)))
+		} else if s.StatusMsg != "" {
+			rootChildren = append(rootChildren, statusBox("status_banner", "accent", s.StatusMsg))
+		}
 	}
 
 	splitW := s.RailWidth
 	if splitW <= 0 {
-		splitW = 300
+		splitW = 320
 	}
 	if s.RailCollapsed {
 		splitW = 48
 	} else if s.ViewportW >= 680 {
 		maxAllowed := float32(s.ViewportW) * 0.40
-		if maxAllowed >= 250 && splitW > maxAllowed {
+		if maxAllowed >= 260 && splitW > maxAllowed {
 			splitW = maxAllowed
 		}
 	}
@@ -56,9 +58,9 @@ func RenderTree(s State) pluginapi.UITree {
 		Props: mustProps(pluginapi.UISplitProps{
 			Axis:               "h",
 			Size:               splitW,
-			Min:                250,
+			Min:                260,
 			Max:                420,
-			DefaultSize:        300,
+			DefaultSize:        320,
 			Collapsible:        true,
 			Collapsed:          s.RailCollapsed,
 			ResetOnDoubleClick: true,
@@ -114,73 +116,103 @@ func renderTopBar(s State, ms ModeSession) pluginapi.UINode {
 		ID:   "topbar_left",
 		Kind: pluginapi.UINodeRow,
 		Props: mustProps(pluginapi.UIContainerProps{
-			Gap:         6,
-			Align:       "center",
-			NoFillWidth: true,
+			Gap:   10,
+			Align: "center",
+			Grow:  true,
 		}),
 		Children: []pluginapi.UINode{modeTabs},
 	}
 
-	var titleKids []pluginapi.UINode
+	var centerKids []pluginapi.UINode
+	if len(ms.InputFiles) > 1 {
+		centerKids = append(centerKids, pluginapi.UINode{
+			ID:   "topbar_stepper",
+			Kind: pluginapi.UINodeRow,
+			Props: mustProps(pluginapi.UIContainerProps{
+				Surface:     "ground",
+				BorderSize:  1,
+				BorderToken: "quiet",
+				PaddingH:    4,
+				PaddingV:    2,
+				Gap:         4,
+				Align:       "center",
+				NoFillWidth: true,
+			}),
+			Children: []pluginapi.UINode{
+				{
+					ID:   "btn_prev_media",
+					Kind: pluginapi.UINodeButton,
+					Props: mustProps(pluginapi.UIButtonProps{
+						Label:    "Previous media",
+						Icon:     "chevron-left",
+						IconOnly: true,
+						Variant:  "ghost",
+						Width:    28,
+						Height:   28,
+						Disabled: ms.ActiveFileIdx <= 0,
+						Tooltip:  "Previous file",
+					}),
+				},
+				{
+					ID:   "lbl_media_pos",
+					Kind: pluginapi.UINodeText,
+					Props: mustProps(pluginapi.UITextProps{
+						Text:        fmt.Sprintf("%d / %d", ms.ActiveFileIdx+1, len(ms.InputFiles)),
+						FontSize:    12,
+						FontWeight:  600,
+						SingleLine:  true,
+						TabularNums: true,
+						PaddingH:    4,
+					}),
+				},
+				{
+					ID:   "btn_next_media",
+					Kind: pluginapi.UINodeButton,
+					Props: mustProps(pluginapi.UIButtonProps{
+						Label:    "Next media",
+						Icon:     "chevron-right",
+						IconOnly: true,
+						Variant:  "ghost",
+						Width:    28,
+						Height:   28,
+						Disabled: ms.ActiveFileIdx >= len(ms.InputFiles)-1,
+						Tooltip:  "Next file",
+					}),
+				},
+			},
+		})
+	}
 	if ms.Probe != nil {
 		metaLine := formatProbeMetaLine(ms.Probe)
-		titleKids = []pluginapi.UINode{
-			{
-				ID:   "summary_title",
-				Kind: pluginapi.UINodeText,
-				Props: mustProps(pluginapi.UITextProps{
-					Text:       filepath.Base(ms.Probe.Path),
-					FontSize:   13,
-					FontWeight: 700,
-					Align:      "center",
-					SingleLine: true,
-					Tooltip:    ms.Probe.Path + " · " + metaLine,
-				}),
-			},
-			{
-				ID:   "summary_meta",
-				Kind: pluginapi.UINodeText,
-				Props: mustProps(pluginapi.UITextProps{
-					Text:        metaLine,
-					Variant:     "muted",
-					FontSize:    11,
-					Align:       "center",
-					TabularNums: true,
-					SingleLine:  true,
-				}),
-			},
-		}
-	} else {
-		titleKids = []pluginapi.UINode{
-			{
-				ID:   "summary_empty",
-				Kind: pluginapi.UINodeText,
-				Props: mustProps(pluginapi.UITextProps{
-					Text:       "No media loaded",
-					Variant:    "muted",
-					FontSize:   12,
-					Align:      "center",
-					SingleLine: true,
-				}),
-			},
-		}
+		centerKids = append(centerKids, pluginapi.UINode{
+			ID:   "summary_title",
+			Kind: pluginapi.UINodeText,
+			Props: mustProps(pluginapi.UITextProps{
+				Text:       filepath.Base(ms.Probe.Path),
+				FontSize:   13,
+				FontWeight: 600,
+				SingleLine: true,
+				Tooltip:    ms.Probe.Path + " · " + metaLine,
+			}),
+		})
 	}
-	titleGroup := pluginapi.UINode{
-		ID:   "topbar_title",
-		Kind: pluginapi.UINodeColumn,
+	centerGroup := pluginapi.UINode{
+		ID:   "topbar_center",
+		Kind: pluginapi.UINodeRow,
 		Props: mustProps(pluginapi.UIContainerProps{
-			Gap:      1,
-			PaddingH: 8,
-			Align:    "center",
-			Grow:     true,
+			Gap:         8,
+			Align:       "center",
+			NoFillWidth: true,
 		}),
-		Children: titleKids,
+		Children: centerKids,
 	}
 
 	canExport := s.HasFFmpeg && ms.Probe != nil && (s.Mode != engine.ModeFrames || ms.Probe.HasVideo())
 	toggleIcon := "collapse-right"
+	toggleTip := "Collapse Inspector"
 	if s.RailCollapsed {
 		toggleIcon = "collapse-left"
+		toggleTip = "Expand Inspector"
 	}
 
 	rightKids := []pluginapi.UINode{
@@ -188,12 +220,10 @@ func renderTopBar(s State, ms ModeSession) pluginapi.UINode {
 			ID:   "btn_pick_media",
 			Kind: pluginapi.UINodeButton,
 			Props: mustProps(pluginapi.UIButtonProps{
-				Label:    "Add Media",
-				Icon:     "plus",
-				Variant:  "secondary",
-				Height:   30,
-				PaddingX: 10,
-				PaddingY: 4,
+				Label:   "Add Media",
+				Icon:    "plus",
+				Variant: "secondary",
+				Height:  32,
 				PickFile: &pluginapi.UIFilePickerProps{
 					Label:      "Select Media Files",
 					Mode:       "open",
@@ -202,62 +232,43 @@ func renderTopBar(s State, ms ModeSession) pluginapi.UINode {
 				},
 			}),
 		},
-		{
-			ID:   "btn_add_queue",
-			Kind: pluginapi.UINodeButton,
-			Props: mustProps(pluginapi.UIButtonProps{
-				Label:    "+ Queue",
-				Variant:  "secondary",
-				Height:   30,
-				PaddingX: 10,
-				PaddingY: 4,
-				Disabled: !canExport,
-			}),
-		},
-		{
-			ID:   "btn_export",
-			Kind: pluginapi.UINodeButton,
-			Props: mustProps(pluginapi.UIButtonProps{
-				Label:    "Export",
-				Variant:  "primary",
-				Height:   30,
-				PaddingX: 12,
-				PaddingY: 4,
-				Disabled: !canExport,
-			}),
-		},
 	}
-	if shouldShowBottomDeck(s, ms) {
-		deckIcon := "chevron-down"
-		deckTip := "Hide Player Deck"
-		if s.DeckCollapsed {
-			deckIcon = "chevron-up"
-			deckTip = "Show Player Deck"
+	if s.RailCollapsed {
+		if s.QueueRunning {
+			rightKids = append(rightKids, pluginapi.UINode{
+				ID:   "btn_cancel_queue",
+				Kind: pluginapi.UINodeButton,
+				Props: mustProps(pluginapi.UIButtonProps{
+					Label:   "Cancel",
+					Variant: "danger",
+					Icon:    "close",
+					Height:  32,
+				}),
+			})
+		} else {
+			rightKids = append(rightKids, pluginapi.UINode{
+				ID:   "btn_export",
+				Kind: pluginapi.UINodeButton,
+				Props: mustProps(pluginapi.UIButtonProps{
+					Label:    "Export",
+					Variant:  "primary",
+					Height:   32,
+					Disabled: !canExport,
+				}),
+			})
 		}
-		rightKids = append(rightKids, pluginapi.UINode{
-			ID:   "btn_top_deck_toggle",
-			Kind: pluginapi.UINodeButton,
-			Props: mustProps(pluginapi.UIButtonProps{
-				Icon:     deckIcon,
-				IconOnly: true,
-				Variant:  "secondary",
-				Selected: !s.DeckCollapsed,
-				Width:    30,
-				Height:   30,
-				Tooltip:  deckTip,
-			}),
-		})
 	}
 	rightKids = append(rightKids, pluginapi.UINode{
 		ID:   "btn_rail_toggle",
 		Kind: pluginapi.UINodeButton,
 		Props: mustProps(pluginapi.UIButtonProps{
+			Label:    toggleTip,
 			Icon:     toggleIcon,
 			IconOnly: true,
 			Variant:  "secondary",
-			Width:    30,
-			Height:   30,
-			Tooltip:  "Toggle Inspector Sidebar",
+			Width:    32,
+			Height:   32,
+			Tooltip:  toggleTip,
 		}),
 	})
 
@@ -265,9 +276,10 @@ func renderTopBar(s State, ms ModeSession) pluginapi.UINode {
 		ID:   "topbar_right",
 		Kind: pluginapi.UINodeRow,
 		Props: mustProps(pluginapi.UIContainerProps{
-			Gap:         6,
+			Gap:         8,
 			Align:       "center",
 			NoFillWidth: true,
+			Wrap:        true,
 		}),
 		Children: rightKids,
 	}
@@ -279,14 +291,14 @@ func renderTopBar(s State, ms ModeSession) pluginapi.UINode {
 			Surface:     "paper",
 			BorderSides: [4]int{0, 0, 2, 0},
 			BorderToken: "ink",
-			PaddingH:    10,
-			PaddingV:    6,
+			PaddingH:    14,
+			PaddingV:    8,
 			Gap:         8,
 			Align:       "center",
 			Justify:     "between",
 			Wrap:        true,
 		}),
-		Children: []pluginapi.UINode{leftGroup, titleGroup, rightControls},
+		Children: []pluginapi.UINode{leftGroup, centerGroup, rightControls},
 	}
 }
 
@@ -428,35 +440,29 @@ func renderNeedBanner(s State, id, msg, btnLabel string) pluginapi.UINode {
 	}
 }
 
-func renderBanner(id, msg, surface string) pluginapi.UINode {
-	bg := surface
-	borderSides := [4]int{0, 0, 2, 0}
-	borderTok := "ink"
-	displayMsg := msg
-	if surface == "danger" {
-		bg = "paper"
-		borderSides = [4]int{0, 0, 2, 4}
-		borderTok = "danger"
-		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(displayMsg)), "error") {
-			displayMsg = "Error: " + displayMsg
-		}
+func formatErrorBannerMsg(msg string) string {
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(msg)), "error") {
+		return "Error: " + msg
 	}
+	return msg
+}
+
+func statusBox(id, tone, msg string) pluginapi.UINode {
 	return pluginapi.UINode{
 		ID:   id,
 		Kind: pluginapi.UINodeRow,
 		Props: mustProps(pluginapi.UIContainerProps{
-			Surface:     bg,
-			BorderSides: borderSides,
-			BorderToken: borderTok,
-			PaddingH:    14,
-			PaddingV:    6,
+			Surface:     "paper",
+			Padding:     10,
+			BorderSides: [4]int{0, 0, 2, 4},
+			BorderToken: tone,
 		}),
 		Children: []pluginapi.UINode{
 			{
 				ID:   id + "_txt",
 				Kind: pluginapi.UINodeText,
 				Props: mustProps(pluginapi.UITextProps{
-					Text:    displayMsg,
+					Text:    msg,
 					Variant: "body",
 				}),
 			},
@@ -464,16 +470,27 @@ func renderBanner(id, msg, surface string) pluginapi.UINode {
 	}
 }
 
+func dividerNode(id string) pluginapi.UINode {
+	return pluginapi.UINode{
+		ID:   id,
+		Kind: pluginapi.UINodeRow,
+		Props: mustProps(pluginapi.UIContainerProps{
+			Height:  2,
+			Surface: "ground",
+		}),
+	}
+}
+
 func modeEmptyCopy(mode string) (string, string) {
 	switch normalizeMode(mode) {
 	case engine.ModeTrim:
-		return "Trim & Merge", "Load a video or audio file to set IN/OUT cuts on the filmstrip, or add multiple files to merge."
+		return "Trim & Merge", "Choose media to trim on the filmstrip or merge clips."
 	case engine.ModeStreams:
-		return "Audio & Subs", "Load a media file to swap audio tracks, normalize loudness, mux or burn subtitles, and edit metadata."
+		return "Audio & Subs", "Choose media to swap audio, subtitles, or metadata."
 	case engine.ModeFrames:
-		return "GIF & Frames", "Load a video to pick a scene range and export animated GIF/WebP, image sequences, or contact sheets."
+		return "GIF & Frames", "Choose a video to create GIFs, WebP, or frame sheets."
 	default:
-		return "Convert & Compress", "Load a video or audio file to preview playback and convert formats, codecs, or target file size."
+		return "Convert & Compress", "Choose a video or audio file to convert."
 	}
 }
 
@@ -495,9 +512,8 @@ func renderPreviewOffCard(ms ModeSession, w int) pluginapi.UINode {
 		Kind: pluginapi.UINodeColumn,
 		Props: mustProps(pluginapi.UIContainerProps{
 			Surface:     "paper",
-			BorderSize:  3,
-			BorderToken: "ink",
-			Shadow:      [2]int{5, 5},
+			BorderSize:  1,
+			BorderToken: "quiet",
 			Padding:     20,
 			Gap:         8,
 			Width:       w,
@@ -527,7 +543,7 @@ func renderPreviewOffCard(ms ModeSession, w int) pluginapi.UINode {
 				ID:   "stage_preview_off_hint",
 				Kind: pluginapi.UINodeText,
 				Props: mustProps(pluginapi.UITextProps{
-					Text:    "Video preview is turned off in Settings for instant loading. Configure options on the right and click Export.",
+					Text:    "Video preview is off in Settings.",
 					Variant: "muted",
 					Align:   "center",
 				}),
@@ -542,9 +558,8 @@ func renderPreviewDeferredCard(s State, ms ModeSession, w int) pluginapi.UINode 
 		Kind: pluginapi.UINodeColumn,
 		Props: mustProps(pluginapi.UIContainerProps{
 			Surface:     "paper",
-			BorderSize:  3,
-			BorderToken: "ink",
-			Shadow:      [2]int{5, 5},
+			BorderSize:  1,
+			BorderToken: "quiet",
 			Padding:     20,
 			Gap:         10,
 			Width:       w,
@@ -574,7 +589,7 @@ func renderPreviewDeferredCard(s State, ms ModeSession, w int) pluginapi.UINode 
 				ID:   "stage_deferred_hint",
 				Kind: pluginapi.UINodeText,
 				Props: mustProps(pluginapi.UITextProps{
-					Text:    "Fast Load active — video player skipped until needed. You can export immediately or load the preview below.",
+					Text:    "Preview skipped for fast load.",
 					Variant: "muted",
 					Align:   "center",
 				}),
@@ -600,9 +615,8 @@ func renderProxyBuildingCard(ms ModeSession, w int) pluginapi.UINode {
 		Kind: pluginapi.UINodeColumn,
 		Props: mustProps(pluginapi.UIContainerProps{
 			Surface:     "paper",
-			BorderSize:  3,
-			BorderToken: "ink",
-			Shadow:      [2]int{5, 5},
+			BorderSize:  1,
+			BorderToken: "quiet",
 			Padding:     20,
 			Gap:         12,
 			Width:       w,
@@ -678,9 +692,8 @@ func renderProxyNeededCard(s State, ms ModeSession, w int) pluginapi.UINode {
 		Kind: pluginapi.UINodeColumn,
 		Props: mustProps(pluginapi.UIContainerProps{
 			Surface:     "paper",
-			BorderSize:  3,
-			BorderToken: "ink",
-			Shadow:      [2]int{5, 5},
+			BorderSize:  1,
+			BorderToken: "quiet",
 			Padding:     20,
 			Gap:         10,
 			Width:       w,
@@ -750,10 +763,9 @@ func renderMonitorStage(s State, ms ModeSession) pluginapi.UINode {
 						Subtitle:    emptySub,
 						Icon:        "film",
 						IconSize:    36,
-						ActionLabel: "Select Media Files…",
+						ActionLabel: "Add Media",
 						Width:       emptyW,
-						BorderWidth: 3,
-						Shadow:      [2]int{5, 5},
+						BorderWidth: 2,
 						PickFile: &pluginapi.UIFilePickerProps{
 							Label:      "Select Media Files",
 							Mode:       "open",
@@ -947,14 +959,15 @@ func renderAudioMonitorCard(s State, ms ModeSession, w int) pluginapi.UINode {
 		ID:   "audio_only_card",
 		Kind: pluginapi.UINodeColumn,
 		Props: mustProps(pluginapi.UIContainerProps{
-			Surface: "ground",
-			Border:  true,
-			Padding: 20,
-			Gap:     6,
-			Width:   w,
-			Height:  140,
-			Align:   "center",
-			Justify: "center",
+			Surface:     "paper",
+			BorderSize:  1,
+			BorderToken: "quiet",
+			Padding:     20,
+			Gap:         6,
+			Width:       w,
+			Height:      140,
+			Align:       "center",
+			Justify:     "center",
 		}),
 		Children: kids,
 	}
@@ -967,27 +980,16 @@ func renderFullscreenTransportRow(s State, ms ModeSession) pluginapi.UINode {
 	}
 	playLabel, playIcon := playButtonState(ms)
 	isTrim := modeUsesTrimRange(s.Mode)
-	kids := make([]pluginapi.UINode, 0, 10)
-	if isTrim {
-		kids = append(kids, pluginapi.UINode{
-			ID:   "fs_jump_in",
-			Kind: pluginapi.UINodeButton,
-			Props: mustProps(pluginapi.UIButtonProps{
-				Icon: "skip-back", IconOnly: true, Variant: "secondary", Width: 28, Height: 28,
-				Tooltip: "Jump to IN (Home)",
-			}),
-		})
-	}
-	kids = append(kids,
-		pluginapi.UINode{
+	kids := []pluginapi.UINode{
+		{
 			ID:   "fs_skip_back",
 			Kind: pluginapi.UINodeButton,
 			Props: mustProps(pluginapi.UIButtonProps{
-				Label: "-5s", Variant: "secondary", Height: 28, PaddingX: 7, PaddingY: 3,
+				Label: "-5s", Variant: "ghost", Height: 28, PaddingX: 7, PaddingY: 3,
 				Tooltip: "Back 5 seconds (J)",
 			}),
 		},
-		pluginapi.UINode{
+		{
 			ID:   "fs_play_pause",
 			Kind: pluginapi.UINodeButton,
 			Props: mustProps(pluginapi.UIButtonProps{
@@ -995,60 +997,59 @@ func renderFullscreenTransportRow(s State, ms ModeSession) pluginapi.UINode {
 				Tooltip: "Play / Pause / Resume (Space or K)",
 			}),
 		},
-		pluginapi.UINode{
+		{
 			ID:   "fs_skip_fwd",
 			Kind: pluginapi.UINodeButton,
 			Props: mustProps(pluginapi.UIButtonProps{
-				Label: "+5s", Variant: "secondary", Height: 28, PaddingX: 7, PaddingY: 3,
+				Label: "+5s", Variant: "ghost", Height: 28, PaddingX: 7, PaddingY: 3,
 				Tooltip: "Forward 5 seconds (L)",
 			}),
 		},
-	)
-	if isTrim {
-		kids = append(kids, pluginapi.UINode{
-			ID:   "fs_jump_out",
-			Kind: pluginapi.UINodeButton,
-			Props: mustProps(pluginapi.UIButtonProps{
-				Icon: "skip-forward", IconOnly: true, Variant: "secondary", Width: 28, Height: 28,
-				Tooltip: "Jump to OUT (End)",
+		{
+			ID:   "fs_timecode",
+			Kind: pluginapi.UINodeText,
+			Props: mustProps(pluginapi.UITextProps{
+				Text:          fmt.Sprintf("%s / %s", FormatTimecodePrecise(ms.PlayheadSec), FormatTimecodePrecise(dur)),
+				Variant:       "body",
+				TabularNums:   true,
+				FontWeight:    600,
+				BindVideoTime: "video_player",
+				BindDuration:  dur,
 			}),
-		})
+		},
 	}
-	kids = append(kids, pluginapi.UINode{
-		ID:   "fs_timecode",
-		Kind: pluginapi.UINodeText,
-		Props: mustProps(pluginapi.UITextProps{
-			Text:          fmt.Sprintf("%s / %s", FormatTimecodePrecise(ms.PlayheadSec), FormatTimecodePrecise(dur)),
-			Variant:       "body",
-			TabularNums:   true,
-			FontWeight:    600,
-			BindVideoTime: "video_player",
-			BindDuration:  dur,
-		}),
-	})
 	if isTrim {
 		kids = append(kids,
 			pluginapi.UINode{
 				ID:    "fs_mark_in",
 				Kind:  pluginapi.UINodeButton,
-				Props: mustProps(pluginapi.UIButtonProps{Label: "[ IN", Variant: "secondary"}),
+				Props: mustProps(pluginapi.UIButtonProps{Label: "[ IN", Variant: "ghost", Tooltip: "Set IN point (I)"}),
 			},
 			pluginapi.UINode{
 				ID:    "fs_mark_out",
 				Kind:  pluginapi.UINodeButton,
-				Props: mustProps(pluginapi.UIButtonProps{Label: "OUT ]", Variant: "secondary"}),
+				Props: mustProps(pluginapi.UIButtonProps{Label: "OUT ]", Variant: "ghost", Tooltip: "Set OUT point (O)"}),
 			},
 			pluginapi.UINode{
 				ID:    "fs_loop_toggle",
 				Kind:  pluginapi.UINodeButton,
-				Props: mustProps(pluginapi.UIButtonProps{Label: "Loop", Icon: "repeat", Variant: "secondary", Selected: ms.LoopSelection}),
+				Props: mustProps(pluginapi.UIButtonProps{Label: "Loop", Icon: "repeat", Variant: "ghost", Selected: ms.LoopSelection, Tooltip: "Loop [IN, OUT] (Shift+L)"}),
 			},
 		)
 	}
 	kids = append(kids, pluginapi.UINode{
-		ID:    "fs_snapshot_hd",
-		Kind:  pluginapi.UINodeButton,
-		Props: mustProps(pluginapi.UIButtonProps{Label: "HD", Icon: "camera", Variant: "secondary", Disabled: !s.HasFFmpeg}),
+		ID:   "fs_snapshot_hd",
+		Kind: pluginapi.UINodeButton,
+		Props: mustProps(pluginapi.UIButtonProps{
+			Label:    "Save HD Snapshot",
+			Icon:     "camera",
+			IconOnly: true,
+			Variant:  "ghost",
+			Width:    30,
+			Height:   30,
+			Disabled: !s.HasFFmpeg,
+			Tooltip:  "Save HD Snapshot (S)",
+		}),
 	})
 	return pluginapi.UINode{
 		ID:   "fs_transport_row",
@@ -1085,22 +1086,19 @@ func renderFullscreenDialog(s State, ms ModeSession) pluginapi.UINode {
 	if h < 260 {
 		h = 260
 	}
-	subtitle := "Press Space to Play/Pause · Esc to Exit Fullscreen"
-	if modeUsesTrimRange(s.Mode) {
-		subtitle = "Press Space to Play/Pause · I/O to Mark IN/OUT · Esc to Exit Fullscreen"
-	}
 	return pluginapi.UINode{
 		ID:   "fs_dialog",
 		Kind: pluginapi.UINodeDialog,
 		Props: mustProps(pluginapi.UIDialogProps{
 			Title:       filepath.Base(ms.Probe.Path),
-			Subtitle:    subtitle,
+			Subtitle:    formatProbeMetaLine(ms.Probe),
 			Open:        true,
+			Blocking:    false,
 			Width:       4096,
 			MaxWidth:    4096,
-			BorderWidth: 3,
-			Shadow:      [2]int{6, 6},
-			Padding:     14,
+			BorderWidth: 2,
+			Shadow:      [2]int{4, 4},
+			Padding:     12,
 		}),
 		Children: []pluginapi.UINode{
 			pluginapi.UINode{
@@ -1173,7 +1171,7 @@ func renderInspectorSidebar(s State, ms ModeSession) pluginapi.UINode {
 	}
 
 	activeTab := s.ActiveTab
-	if activeTab != "queue" && activeTab != "files" {
+	if activeTab != "queue" {
 		activeTab = "inspector"
 	}
 
@@ -1184,118 +1182,176 @@ func renderInspectorSidebar(s State, ms ModeSession) pluginapi.UINode {
 			Active:  activeTab,
 			Compact: true,
 			Tabs: []pluginapi.SurfaceOption{
-				{Label: "Inspector", Value: "inspector"},
-				{Label: fmt.Sprintf("Files (%d)", len(ms.InputFiles)), Value: "files"},
+				{Label: "Settings", Value: "inspector"},
 				{Label: fmt.Sprintf("Queue (%d)", len(s.QueueItems)), Value: "queue"},
 			},
 		}),
 	}
 
-	children := []pluginapi.UINode{tabsNode}
-	switch activeTab {
-	case "queue":
-		children = append(children, renderQueuePanel(s))
-	case "files":
-		children = append(children, renderFilesPanel(ms))
-	default:
-		children = append(children, renderInspectorPanel(s, ms))
+	var scrollChildren []pluginapi.UINode
+	if s.ErrorMsg != "" {
+		scrollChildren = append(scrollChildren, statusBox("err_banner", "danger", formatErrorBannerMsg(s.ErrorMsg)))
+	} else if ms.ProbeError != "" {
+		scrollChildren = append(scrollChildren, statusBox("probe_err_banner", "danger", formatErrorBannerMsg(ms.ProbeError)))
+	} else if s.StatusMsg != "" {
+		scrollChildren = append(scrollChildren, statusBox("status_banner", "accent", s.StatusMsg))
+	}
+
+	if activeTab == "queue" {
+		scrollChildren = append(scrollChildren, renderQueuePanel(s))
+	} else {
+		scrollChildren = append(scrollChildren, renderFilesDrawer(ms, s.FilesExpanded)...)
+		scrollChildren = append(scrollChildren, dividerNode("div_files"))
+		scrollChildren = append(scrollChildren, renderInspectorPanel(s, ms))
 	}
 
 	stacked := s.ViewportW > 0 && s.ViewportW < 680
-	sidebarKind := pluginapi.UINodeScroll
+	scrollKind := pluginapi.UINodeScroll
 	borderSides := [4]int{0, 0, 0, 2}
 	if stacked {
-		sidebarKind = pluginapi.UINodeColumn
+		scrollKind = pluginapi.UINodeColumn
 		borderSides = [4]int{2, 0, 0, 0}
 	}
 
 	return pluginapi.UINode{
-		ID:   "inspector_sidebar",
-		Kind: sidebarKind,
+		ID:   "rail_container",
+		Kind: pluginapi.UINodeColumn,
 		Props: mustProps(pluginapi.UIContainerProps{
 			FillHeight:  !stacked,
+			Gap:         0,
 			Surface:     "paper",
 			BorderSides: borderSides,
 			BorderToken: "ink",
-			Padding:     10,
-			Gap:         10,
-		}),
-		Children: children,
-	}
-}
-
-func renderFilesPanel(ms ModeSession) pluginapi.UINode {
-	hdr := pluginapi.UINode{
-		ID:   "files_hdr_row",
-		Kind: pluginapi.UINodeRow,
-		Props: mustProps(pluginapi.UIContainerProps{
-			Gap:     6,
-			Align:   "center",
-			Justify: "between",
 		}),
 		Children: []pluginapi.UINode{
 			{
-				ID:   "files_add",
-				Kind: pluginapi.UINodeButton,
-				Props: mustProps(pluginapi.UIButtonProps{
-					Label:   "+ Add Files",
-					Variant: "secondary",
-					PickFile: &pluginapi.UIFilePickerProps{
-						Label:      "Add Media Files",
-						Mode:       "open",
-						Multiple:   true,
-						Extensions: mediaExtensions,
-					},
+				ID:   "rail_tabs_hdr",
+				Kind: pluginapi.UINodeRow,
+				Props: mustProps(pluginapi.UIContainerProps{
+					PaddingH:    10,
+					PaddingV:    8,
+					Surface:     "paper",
+					BorderSides: [4]int{0, 0, 1, 0},
+					BorderToken: "quiet",
 				}),
+				Children: []pluginapi.UINode{tabsNode},
 			},
 			{
-				ID:   "btn_clear_files",
-				Kind: pluginapi.UINodeButton,
-				Props: mustProps(pluginapi.UIButtonProps{
-					Label:    "Clear",
-					Variant:  "ghost",
-					Disabled: len(ms.InputFiles) == 0,
+				ID:   "rail_scroll",
+				Kind: scrollKind,
+				Props: mustProps(pluginapi.UIContainerProps{
+					Surface: "paper",
+					Padding: 14,
+					Gap:     10,
+					Grow:    !stacked,
 				}),
+				Children: scrollChildren,
 			},
+			renderSidebarFooter(s, ms),
 		},
 	}
+}
 
-	if len(ms.InputFiles) == 0 {
-		return pluginapi.UINode{
-			ID:   "files_panel",
-			Kind: pluginapi.UINodeColumn,
-			Props: mustProps(pluginapi.UIContainerProps{Gap: 10}),
-			Children: []pluginapi.UINode{
-				hdr,
-				{
-					ID:   "files_empty",
-					Kind: pluginapi.UINodeEmpty,
-					Props: mustProps(pluginapi.UIEmptyProps{
-						Title:    "No files loaded",
-						Subtitle: "Add one or more media files for this mode.",
-					}),
-				},
-			},
-		}
+func renderFilesDrawer(ms ModeSession, expanded bool) []pluginapi.UINode {
+	toggleIcon := "chevron-down"
+	if expanded {
+		toggleIcon = "chevron-up"
+	}
+	summaryLabel := "No files loaded"
+	if len(ms.InputFiles) == 1 {
+		summaryLabel = fmt.Sprintf("Files (1) · %s", filepath.Base(ms.InputFiles[0]))
+	} else if len(ms.InputFiles) > 1 {
+		summaryLabel = fmt.Sprintf("Files (%d)", len(ms.InputFiles))
 	}
 
-	kids := []pluginapi.UINode{hdr}
+	hdrChildren := []pluginapi.UINode{
+		{
+			ID:   "btn_files_toggle",
+			Kind: pluginapi.UINodeButton,
+			Props: mustProps(pluginapi.UIButtonProps{
+				Label:    summaryLabel,
+				Icon:     toggleIcon,
+				Variant:  "ghost",
+				Grow:     true,
+				Selected: expanded,
+			}),
+		},
+	}
+	if expanded && len(ms.InputFiles) > 0 {
+		hdrChildren = append(hdrChildren, pluginapi.UINode{
+			ID:   "btn_clear_files",
+			Kind: pluginapi.UINodeButton,
+			Props: mustProps(pluginapi.UIButtonProps{
+				Label:   "Clear",
+				Variant: "ghost",
+				Height:  28,
+			}),
+		})
+	}
+
+	nodes := []pluginapi.UINode{
+		{
+			ID:   "files_hdr_row",
+			Kind: pluginapi.UINodeRow,
+			Props: mustProps(pluginapi.UIContainerProps{
+				Justify: "between",
+				Align:   "center",
+				Gap:     6,
+			}),
+			Children: hdrChildren,
+		},
+	}
+	if !expanded {
+		return nodes
+	}
+
+	nodes = append(nodes, pluginapi.UINode{
+		ID:   "files_add",
+		Kind: pluginapi.UINodeButton,
+		Props: mustProps(pluginapi.UIButtonProps{
+			Label:   "+ Add Files",
+			Variant: "secondary",
+			PickFile: &pluginapi.UIFilePickerProps{
+				Label:      "Add Media Files",
+				Mode:       "open",
+				Multiple:   true,
+				Extensions: mediaExtensions,
+			},
+		}),
+	})
+
+	if len(ms.InputFiles) == 0 {
+		nodes = append(nodes, pluginapi.UINode{
+			ID:   "files_empty",
+			Kind: pluginapi.UINodeText,
+			Props: mustProps(pluginapi.UITextProps{
+				Text:     "Add one or more media files for this mode.",
+				Variant:  "muted",
+				FontSize: 12,
+			}),
+		})
+		return nodes
+	}
+
 	for i, path := range ms.InputFiles {
 		selected := i == ms.ActiveFileIdx
-		surface := "ground"
-		borderTok := "ink"
+		rowSurface := "paper"
+		borderTok := "quiet"
+		borderSides := [4]int{0, 0, 1, 0}
 		if selected {
-			surface = "field_support"
+			rowSurface = "field_support"
 			borderTok = "accent"
+			borderSides = [4]int{0, 0, 1, 4}
 		}
-		kids = append(kids, pluginapi.UINode{
+		nodes = append(nodes, pluginapi.UINode{
 			ID:   fmt.Sprintf("file_row_%d", i),
 			Kind: pluginapi.UINodeRow,
 			Props: mustProps(pluginapi.UIContainerProps{
-				Surface:     surface,
-				Border:      true,
+				Surface:     rowSurface,
+				BorderSides: borderSides,
 				BorderToken: borderTok,
-				Padding:     6,
+				PaddingV:    4,
+				PaddingH:    6,
 				Gap:         6,
 				Align:       "center",
 			}),
@@ -1304,7 +1360,7 @@ func renderFilesPanel(ms ModeSession) pluginapi.UINode {
 					ID:   fmt.Sprintf("file_select_%d", i),
 					Kind: pluginapi.UINodeButton,
 					Props: mustProps(pluginapi.UIButtonProps{
-						Label:    fmt.Sprintf("%d. %s", i+1, filepath.Base(path)),
+						Label:    filepath.Base(path),
 						Variant:  "ghost",
 						Selected: selected,
 						Grow:     true,
@@ -1315,9 +1371,10 @@ func renderFilesPanel(ms ModeSession) pluginapi.UINode {
 					ID:   fmt.Sprintf("file_remove_%d", i),
 					Kind: pluginapi.UINodeButton,
 					Props: mustProps(pluginapi.UIButtonProps{
-						Icon:     "trash",
+						Label:    "Remove",
+						Icon:     "close",
 						IconOnly: true,
-						Variant:  "danger",
+						Variant:  "ghost",
 						Width:    28,
 						Height:   28,
 						Tooltip:  "Remove file",
@@ -1326,13 +1383,7 @@ func renderFilesPanel(ms ModeSession) pluginapi.UINode {
 			},
 		})
 	}
-
-	return pluginapi.UINode{
-		ID:       "files_panel",
-		Kind:     pluginapi.UINodeColumn,
-		Props:    mustProps(pluginapi.UIContainerProps{Gap: 8}),
-		Children: kids,
-	}
+	return nodes
 }
 
 func renderInspectorPanel(s State, ms ModeSession) pluginapi.UINode {
@@ -1358,97 +1409,50 @@ func renderInspectorPanel(s State, ms ModeSession) pluginapi.UINode {
 }
 
 func renderConvertInspector(s State, ms ModeSession) []pluginapi.UINode {
-	subTab := s.ConvertSubTab
-	if subTab != "format" && subTab != "quality" && subTab != "output" {
-		subTab = "presets"
+	presetBtns := make([]pluginapi.UINode, 0, len(ConvertPresets))
+	for _, p := range ConvertPresets {
+		presetBtns = append(presetBtns, pluginapi.UINode{
+			ID:   "preset_" + p.ID,
+			Kind: pluginapi.UINodeButton,
+			Props: mustProps(pluginapi.UIButtonProps{
+				Label:    p.Label,
+				Variant:  "ghost",
+				Height:   28,
+				Selected: s.ActivePreset == p.ID,
+				Tooltip:  p.Tag + " — " + p.Description,
+			}),
+		})
+	}
+
+	mediaKind := nonEmptyStr(s.ConvertMediaKind, "video")
+	if engine.IsAudioOnlyContainer(s.Opts.Container) {
+		mediaKind = "audio"
+	}
+
+	containerOpts := []pluginapi.SurfaceOption{
+		{Label: "MP4 (Universal)", Value: "mp4"},
+		{Label: "MKV (Matroska)", Value: "mkv"},
+		{Label: "WebM (Web)", Value: "webm"},
+		{Label: "MOV (QuickTime)", Value: "mov"},
+	}
+	if mediaKind == "audio" {
+		containerOpts = []pluginapi.SurfaceOption{
+			{Label: "MP3 (Audio)", Value: "mp3"},
+			{Label: "M4A (AAC Audio)", Value: "m4a"},
+			{Label: "FLAC (Lossless)", Value: "flac"},
+			{Label: "WAV (PCM Audio)", Value: "wav"},
+			{Label: "Opus (Compact)", Value: "opus"},
+		}
 	}
 
 	nodes := []pluginapi.UINode{
 		{
-			ID:   "conv_subtabs",
-			Kind: pluginapi.UINodeTabs,
-			Props: mustProps(pluginapi.UITabsProps{
-				Active:  subTab,
-				Compact: true,
-				Tabs: []pluginapi.SurfaceOption{
-					{Label: "Presets", Value: "presets"},
-					{Label: "Format", Value: "format"},
-					{Label: "Quality", Value: "quality"},
-					{Label: "Output", Value: "output"},
-				},
-			}),
+			ID:       "conv_presets",
+			Kind:     pluginapi.UINodeRow,
+			Props:    mustProps(pluginapi.UIContainerProps{Gap: 4, Wrap: true}),
+			Children: presetBtns,
 		},
-	}
-
-	switch subTab {
-	case "presets":
-		for _, p := range ConvertPresets {
-			selected := s.ActivePreset == p.ID
-			surface := "ground"
-			borderTok := "ink"
-			if selected {
-				surface = "field_support"
-				borderTok = "accent"
-			}
-			nodes = append(nodes, pluginapi.UINode{
-				ID:   "preset_card_" + p.ID,
-				Kind: pluginapi.UINodeColumn,
-				Props: mustProps(pluginapi.UIContainerProps{
-					Surface:     surface,
-					Border:      true,
-					BorderToken: borderTok,
-					Padding:     8,
-					Gap:         4,
-				}),
-				Children: []pluginapi.UINode{
-					{
-						ID:   "preset_hdr_" + p.ID,
-						Kind: pluginapi.UINodeRow,
-						Props: mustProps(pluginapi.UIContainerProps{
-							Justify: "between",
-							Align:   "center",
-							Gap:     6,
-						}),
-						Children: []pluginapi.UINode{
-							{
-								ID:   "preset_" + p.ID,
-								Kind: pluginapi.UINodeButton,
-								Props: mustProps(pluginapi.UIButtonProps{
-									Label:    p.Label,
-									Variant:  "secondary",
-									Selected: selected,
-								}),
-							},
-							{
-								ID:   "preset_tag_" + p.ID,
-								Kind: pluginapi.UINodeText,
-								Props: mustProps(pluginapi.UITextProps{
-									Text:     p.Tag,
-									Variant:  "muted",
-									FontSize: 11,
-								}),
-							},
-						},
-					},
-					{
-						ID:   "preset_desc_" + p.ID,
-						Kind: pluginapi.UINodeText,
-						Props: mustProps(pluginapi.UITextProps{
-							Text:     p.Description,
-							Variant:  "muted",
-							FontSize: 12,
-						}),
-					},
-				},
-			})
-		}
-
-	case "format":
-		mediaKind := nonEmptyStr(s.ConvertMediaKind, "video")
-		if engine.IsAudioOnlyContainer(s.Opts.Container) {
-			mediaKind = "audio"
-		}
-		nodes = append(nodes, pluginapi.UINode{
+		{
 			ID:   "conv_media_kind",
 			Kind: pluginapi.UINodeSelect,
 			Props: mustProps(pluginapi.UISelectProps{
@@ -1460,35 +1464,121 @@ func renderConvertInspector(s State, ms ModeSession) []pluginapi.UINode {
 					{Label: "Audio Only", Value: "audio"},
 				},
 			}),
-		})
-
-		containerOpts := []pluginapi.SurfaceOption{
-			{Label: "MP4 (Universal)", Value: "mp4"},
-			{Label: "MKV (Matroska)", Value: "mkv"},
-			{Label: "WebM (Web)", Value: "webm"},
-			{Label: "MOV (QuickTime)", Value: "mov"},
-		}
-		if mediaKind == "audio" {
-			containerOpts = []pluginapi.SurfaceOption{
-				{Label: "MP3 (Audio)", Value: "mp3"},
-				{Label: "M4A (AAC Audio)", Value: "m4a"},
-				{Label: "FLAC (Lossless)", Value: "flac"},
-				{Label: "WAV (PCM Audio)", Value: "wav"},
-				{Label: "Opus (Compact)", Value: "opus"},
-			}
-		}
-
-		nodes = append(nodes, pluginapi.UINode{
+		},
+		{
 			ID:   "conv_container",
 			Kind: pluginapi.UINodeSelect,
 			Props: mustProps(pluginapi.UISelectProps{
-				Label:   "Container",
+				Label:   "Format",
 				Value:   s.Opts.Container,
 				Style:   "dropdown",
 				Options: containerOpts,
 			}),
-		})
+		},
+	}
 
+	isCopyAll := mediaKind == "video" && s.Opts.VideoCodec == "copy"
+	if mediaKind == "video" && !isCopyAll {
+		switch s.Opts.QualityMode {
+		case "target_mb":
+			nodes = append(nodes, pluginapi.UINode{
+				ID:   "conv_target_mb",
+				Kind: pluginapi.UINodeSelect,
+				Props: mustProps(pluginapi.UISelectProps{
+					Label: "Target Max File Size",
+					Value: fmt.Sprintf("%.0f", s.Opts.TargetSizeMB),
+					Style: "dropdown",
+					Options: []pluginapi.SurfaceOption{
+						{Label: "10 MB (Web / Email)", Value: "10"},
+						{Label: "24 MB (Discord Free)", Value: "24"},
+						{Label: "50 MB (Discord Nitro)", Value: "50"},
+						{Label: "100 MB", Value: "100"},
+					},
+				}),
+			})
+		case "bitrate":
+			nodes = append(nodes, pluginapi.UINode{
+				ID:   "conv_vbitrate",
+				Kind: pluginapi.UINodeSelect,
+				Props: mustProps(pluginapi.UISelectProps{
+					Label: "Video Bitrate",
+					Value: strconv.Itoa(s.Opts.VideoBitrateK),
+					Style: "dropdown",
+					Options: []pluginapi.SurfaceOption{
+						{Label: "1500 kbps", Value: "1500"},
+						{Label: "2500 kbps", Value: "2500"},
+						{Label: "5000 kbps", Value: "5000"},
+						{Label: "10000 kbps", Value: "10000"},
+					},
+				}),
+			})
+		default:
+			crf := float64(s.Opts.CRF)
+			if crf < 14 || crf > 36 {
+				crf = 23
+			}
+			nodes = append(nodes, pluginapi.UINode{
+				ID:   "conv_crf",
+				Kind: pluginapi.UINodeSlider,
+				Props: mustProps(pluginapi.UISliderProps{
+					Label:       fmt.Sprintf("Quality · %s", crfShortTier(int(crf))),
+					Min:         14,
+					Max:         36,
+					Step:        1,
+					Value:       crf,
+					ValueSuffix: " CRF",
+				}),
+			})
+		}
+		nodes = append(nodes, pluginapi.UINode{
+			ID:   "conv_scale",
+			Kind: pluginapi.UINodeSelect,
+			Props: mustProps(pluginapi.UISelectProps{
+				Label: "Resolution",
+				Value: strconv.Itoa(s.Opts.ScaleHeight),
+				Style: "dropdown",
+				Options: []pluginapi.SurfaceOption{
+					{Label: "Original", Value: "0"},
+					{Label: "4K (2160p)", Value: "2160"},
+					{Label: "1080p (Full HD)", Value: "1080"},
+					{Label: "720p (HD)", Value: "720"},
+					{Label: "480p (SD)", Value: "480"},
+				},
+			}),
+		})
+	}
+
+	if mediaKind == "video" {
+		if warn, ok := engine.ValidateCodecContainer(s.Opts.Container, s.Opts.VideoCodec, s.Opts.AudioCodec); !ok {
+			nodes = append(nodes, pluginapi.UINode{
+				ID:   "conv_compat_warn",
+				Kind: pluginapi.UINodeText,
+				Props: mustProps(pluginapi.UITextProps{
+					Text:    warn,
+					Variant: "danger",
+				}),
+			})
+		}
+	}
+
+	advIcon := "chevron-down"
+	advLabel := "Advanced"
+	if s.ConvertShowAdvanced {
+		advIcon = "chevron-up"
+		advLabel = "Hide Advanced"
+	}
+	nodes = append(nodes, pluginapi.UINode{
+		ID:   "btn_conv_adv_toggle",
+		Kind: pluginapi.UINodeButton,
+		Props: mustProps(pluginapi.UIButtonProps{
+			Label:    advLabel,
+			Icon:     advIcon,
+			Variant:  "ghost",
+			Selected: s.ConvertShowAdvanced,
+		}),
+	})
+
+	if s.ConvertShowAdvanced {
 		if mediaKind == "video" {
 			nodes = append(nodes, pluginapi.UINode{
 				ID:   "conv_vcodec",
@@ -1507,15 +1597,38 @@ func renderConvertInspector(s State, ms ModeSession) []pluginapi.UINode {
 					},
 				}),
 			})
-			if warn, ok := engine.ValidateCodecContainer(s.Opts.Container, s.Opts.VideoCodec, s.Opts.AudioCodec); !ok {
-				nodes = append(nodes, pluginapi.UINode{
-					ID:   "conv_compat_warn",
-					Kind: pluginapi.UINodeText,
-					Props: mustProps(pluginapi.UITextProps{
-						Text:    warn,
-						Variant: "danger",
-					}),
-				})
+			if !isCopyAll {
+				nodes = append(nodes,
+					pluginapi.UINode{
+						ID:   "conv_quality_mode",
+						Kind: pluginapi.UINodeSelect,
+						Props: mustProps(pluginapi.UISelectProps{
+							Label: "Rate Control",
+							Value: s.Opts.QualityMode,
+							Style: "dropdown",
+							Options: []pluginapi.SurfaceOption{
+								{Label: "Constant Quality (CRF)", Value: "crf"},
+								{Label: "Target Max Size (MB)", Value: "target_mb"},
+								{Label: "Target Bitrate (kbps)", Value: "bitrate"},
+							},
+						}),
+					},
+					pluginapi.UINode{
+						ID:   "conv_preset",
+						Kind: pluginapi.UINodeSelect,
+						Props: mustProps(pluginapi.UISelectProps{
+							Label: "Encoder Speed",
+							Value: s.Opts.EncoderPreset,
+							Style: "dropdown",
+							Options: []pluginapi.SurfaceOption{
+								{Label: "Ultrafast", Value: "ultrafast"},
+								{Label: "Fast", Value: "fast"},
+								{Label: "Medium (Balanced)", Value: "medium"},
+								{Label: "Slow (Better Compression)", Value: "slow"},
+							},
+						}),
+					},
+				)
 			}
 			if s.HWPlan.SummaryLabel != "" {
 				nodes = append(nodes, pluginapi.UINode{
@@ -1532,7 +1645,6 @@ func renderConvertInspector(s State, ms ModeSession) []pluginapi.UINode {
 
 		cLower := strings.ToLower(strings.TrimSpace(s.Opts.Container))
 		fixedAudioCodec := cLower == "mp3" || cLower == "flac" || cLower == "wav" || cLower == "opus"
-		isCopyAll := mediaKind == "video" && s.Opts.VideoCodec == "copy"
 		effACodec := nonEmptyStr(s.Opts.AudioCodec, "aac")
 		losslessAudio := cLower == "flac" || cLower == "wav" || effACodec == "flac" || effACodec == "copy"
 
@@ -1571,214 +1683,31 @@ func renderConvertInspector(s State, ms ModeSession) []pluginapi.UINode {
 				}),
 			})
 		}
-
-	case "quality":
-		audioOnly := engine.IsAudioOnlyContainer(s.Opts.Container)
-		isCopy := s.Opts.VideoCodec == "copy"
-		if audioOnly || isCopy {
-			msg := "Audio-only container selected — adjust audio bitrate in the Format tab."
-			if isCopy && !audioOnly {
-				msg = "Stream Copy mode copies video frames losslessly without re-encoding."
-			}
-			nodes = append(nodes, pluginapi.UINode{
-				ID:   "qual_copy_note",
-				Kind: pluginapi.UINodeText,
-				Props: mustProps(pluginapi.UITextProps{
-					Text:    msg,
-					Variant: "muted",
-				}),
-			})
-		} else {
-			nodes = append(nodes, pluginapi.UINode{
-				ID:   "conv_quality_mode",
-				Kind: pluginapi.UINodeSelect,
-				Props: mustProps(pluginapi.UISelectProps{
-					Label: "Rate Control",
-					Value: s.Opts.QualityMode,
-					Style: "dropdown",
-					Options: []pluginapi.SurfaceOption{
-						{Label: "Constant Quality (CRF)", Value: "crf"},
-						{Label: "Target Max Size (MB)", Value: "target_mb"},
-						{Label: "Target Bitrate (kbps)", Value: "bitrate"},
-					},
-				}),
-			})
-			switch s.Opts.QualityMode {
-			case "target_mb":
-				nodes = append(nodes, pluginapi.UINode{
-					ID:   "conv_target_mb",
-					Kind: pluginapi.UINodeSelect,
-					Props: mustProps(pluginapi.UISelectProps{
-						Label: "Target Max File Size",
-						Value: fmt.Sprintf("%.0f", s.Opts.TargetSizeMB),
-						Style: "dropdown",
-						Options: []pluginapi.SurfaceOption{
-							{Label: "10 MB (Web / Email)", Value: "10"},
-							{Label: "24 MB (Discord Free)", Value: "24"},
-							{Label: "50 MB (Discord Nitro)", Value: "50"},
-							{Label: "100 MB", Value: "100"},
-						},
-					}),
-				})
-			case "bitrate":
-				nodes = append(nodes, pluginapi.UINode{
-					ID:   "conv_vbitrate",
-					Kind: pluginapi.UINodeSelect,
-					Props: mustProps(pluginapi.UISelectProps{
-						Label: "Video Bitrate",
-						Value: strconv.Itoa(s.Opts.VideoBitrateK),
-						Style: "dropdown",
-						Options: []pluginapi.SurfaceOption{
-							{Label: "1500 kbps", Value: "1500"},
-							{Label: "2500 kbps", Value: "2500"},
-							{Label: "5000 kbps", Value: "5000"},
-							{Label: "10000 kbps", Value: "10000"},
-						},
-					}),
-				})
-			default:
-				crf := float64(s.Opts.CRF)
-				if crf < 14 || crf > 36 {
-					crf = 23
-				}
-				nodes = append(nodes,
-					pluginapi.UINode{
-						ID:   "conv_crf",
-						Kind: pluginapi.UINodeSlider,
-						Props: mustProps(pluginapi.UISliderProps{
-							Label:       "CRF Quality (lower = sharper)",
-							Min:         14,
-							Max:         36,
-							Step:        1,
-							Value:       crf,
-							ValueSuffix: " CRF",
-						}),
-					},
-					pluginapi.UINode{
-						ID:   "conv_crf_hint",
-						Kind: pluginapi.UINodeText,
-						Props: mustProps(pluginapi.UITextProps{
-							Text:     crfQualityHint(int(crf)),
-							Variant:  "muted",
-							FontSize: 12,
-						}),
-					},
-				)
-			}
-
-			nodes = append(nodes,
-				pluginapi.UINode{
-					ID:   "conv_scale",
-					Kind: pluginapi.UINodeSelect,
-					Props: mustProps(pluginapi.UISelectProps{
-						Label: "Resolution Scale",
-						Value: strconv.Itoa(s.Opts.ScaleHeight),
-						Style: "dropdown",
-						Options: []pluginapi.SurfaceOption{
-							{Label: "Original Resolution", Value: "0"},
-							{Label: "4K (2160p)", Value: "2160"},
-							{Label: "1080p (Full HD)", Value: "1080"},
-							{Label: "720p (HD)", Value: "720"},
-							{Label: "480p (SD)", Value: "480"},
-						},
-					}),
-				},
-				pluginapi.UINode{
-					ID:   "conv_preset",
-					Kind: pluginapi.UINodeSelect,
-					Props: mustProps(pluginapi.UISelectProps{
-						Label: "Encoder Speed",
-						Value: s.Opts.EncoderPreset,
-						Style: "dropdown",
-						Options: []pluginapi.SurfaceOption{
-							{Label: "Ultrafast", Value: "ultrafast"},
-							{Label: "Fast", Value: "fast"},
-							{Label: "Medium (Balanced)", Value: "medium"},
-							{Label: "Slow (Better Compression)", Value: "slow"},
-						},
-					}),
-				},
-			)
-		}
-
-	case "output":
-		nodes = append(nodes, renderOutputSection(s, ms)...)
+		nodes = append(nodes, renderCmdDisclosure(s, ms)...)
 	}
 
 	return nodes
 }
 
-func renderOutputSection(s State, ms ModeSession) []pluginapi.UINode {
+func renderCmdDisclosure(s State, ms ModeSession) []pluginapi.UINode {
+	cmdIcon := "chevron-down"
+	cmdLabel := "FFmpeg Command"
+	if s.ShowCmdPreview {
+		cmdIcon = "chevron-up"
+		cmdLabel = "Hide FFmpeg Command"
+	}
 	nodes := []pluginapi.UINode{
 		{
-			ID:   "output_dir_picker",
-			Kind: pluginapi.UINodeDirPicker,
-			Props: mustProps(pluginapi.UIDirPickerProps{
-				Label: "Output Folder",
-				Value: s.OutputDir,
+			ID:   "btn_toggle_cmd",
+			Kind: pluginapi.UINodeButton,
+			Props: mustProps(pluginapi.UIButtonProps{
+				Label:    cmdLabel,
+				Icon:     cmdIcon,
+				Variant:  "ghost",
+				Selected: s.ShowCmdPreview,
 			}),
 		},
 	}
-
-	if ms.Probe != nil {
-		clipDur := ms.Probe.DurationSec
-		if modeUsesTrimRange(s.Mode) && ms.EndSec > ms.StartSec {
-			clipDur = ms.EndSec - ms.StartSec
-		}
-		estBytes, compatLabel, compatOK := engine.EstimateOutputBytes(ms.Probe, s.Mode, s.Opts, clipDur)
-		estLine := compatLabel
-		if estBytes > 0 {
-			estLine = fmt.Sprintf("Est. %s · %s", formatBytesHuman(estBytes), compatLabel)
-		}
-		estVariant := "body"
-		if !compatOK {
-			estVariant = "danger"
-		}
-		nodes = append(nodes, pluginapi.UINode{
-			ID:   "output_est_card",
-			Kind: pluginapi.UINodeColumn,
-			Props: mustProps(pluginapi.UIContainerProps{
-				Surface: "ground",
-				Border:  true,
-				Padding: 10,
-				Gap:     4,
-			}),
-			Children: []pluginapi.UINode{
-				{
-					ID:   "output_est_hdr",
-					Kind: pluginapi.UINodeText,
-					Props: mustProps(pluginapi.UITextProps{
-						Text:       "Export Estimate",
-						FontSize:   12,
-						FontWeight: 700,
-					}),
-				},
-				{
-					ID:   "output_est_val",
-					Kind: pluginapi.UINodeText,
-					Props: mustProps(pluginapi.UITextProps{
-						Text:        estLine,
-						Variant:     estVariant,
-						TabularNums: true,
-					}),
-				},
-			},
-		})
-	}
-
-	cmdToggleLabel := "Show FFmpeg Command ▾"
-	if s.ShowCmdPreview {
-		cmdToggleLabel = "Hide FFmpeg Command ▴"
-	}
-	nodes = append(nodes, pluginapi.UINode{
-		ID:   "btn_toggle_cmd",
-		Kind: pluginapi.UINodeButton,
-		Props: mustProps(pluginapi.UIButtonProps{
-			Label:     cmdToggleLabel,
-			Variant:   "ghost",
-			FillWidth: true,
-		}),
-	})
 	if s.ShowCmdPreview && ms.Probe != nil {
 		if spec, err := s.buildCurrentJobSpec(); err == nil {
 			cmdText := ""
@@ -1793,9 +1722,10 @@ func renderOutputSection(s State, ms ModeSession) []pluginapi.UINode {
 				ID:   "cmd_preview_box",
 				Kind: pluginapi.UINodeColumn,
 				Props: mustProps(pluginapi.UIContainerProps{
-					Surface: "ground",
-					Border:  true,
-					Padding: 8,
+					Surface:     "ground",
+					BorderSize:  1,
+					BorderToken: "quiet",
+					Padding:     8,
 				}),
 				Children: []pluginapi.UINode{
 					{
@@ -1814,23 +1744,128 @@ func renderOutputSection(s State, ms ModeSession) []pluginapi.UINode {
 	return nodes
 }
 
-func renderTrimInspector(s State, ms ModeSession) []pluginapi.UINode {
-	concatOpts := []pluginapi.SurfaceOption{
-		{Label: "Single Clip / Cut List", Value: "single"},
-	}
-	if len(ms.InputFiles) >= 2 {
-		concatOpts = append(concatOpts, pluginapi.SurfaceOption{
-			Label: fmt.Sprintf("Merge %d Queued Files", len(ms.InputFiles)),
-			Value: "concat_files",
+func renderSidebarFooter(s State, ms ModeSession) pluginapi.UINode {
+	canExport := s.HasFFmpeg && ms.Probe != nil && (s.Mode != engine.ModeFrames || ms.Probe.HasVideo())
+	kids := make([]pluginapi.UINode, 0, 3)
+
+	if ms.Probe != nil {
+		clipDur := ms.Probe.DurationSec
+		if modeUsesTrimRange(s.Mode) && ms.EndSec > ms.StartSec {
+			clipDur = ms.EndSec - ms.StartSec
+		}
+		estBytes, compatLabel, compatOK := engine.EstimateOutputBytes(ms.Probe, s.Mode, s.Opts, clipDur)
+		estLine := compatLabel
+		if estBytes > 0 {
+			estLine = fmt.Sprintf("Est. %s · %s", formatBytesHuman(estBytes), compatLabel)
+		}
+		estVariant := "muted"
+		if !compatOK {
+			estVariant = "danger"
+		}
+		kids = append(kids, pluginapi.UINode{
+			ID:   "output_est_val",
+			Kind: pluginapi.UINodeText,
+			Props: mustProps(pluginapi.UITextProps{
+				Text:        estLine,
+				Variant:     estVariant,
+				FontSize:    11,
+				TabularNums: true,
+				SingleLine:  true,
+			}),
 		})
 	}
 
+	kids = append(kids, pluginapi.UINode{
+		ID:   "output_dir_picker",
+		Kind: pluginapi.UINodeDirPicker,
+		Props: mustProps(pluginapi.UIDirPickerProps{
+			Label: "Output Folder",
+			Value: s.OutputDir,
+		}),
+	})
+
+	var actionBtns []pluginapi.UINode
+	if s.QueueRunning {
+		actionBtns = append(actionBtns, pluginapi.UINode{
+			ID:   "btn_cancel_queue",
+			Kind: pluginapi.UINodeButton,
+			Props: mustProps(pluginapi.UIButtonProps{
+				Label:   "Cancel",
+				Variant: "danger",
+				Icon:    "close",
+				Grow:    true,
+			}),
+		})
+	} else {
+		actionBtns = append(actionBtns, pluginapi.UINode{
+			ID:   "btn_export",
+			Kind: pluginapi.UINodeButton,
+			Props: mustProps(pluginapi.UIButtonProps{
+				Label:    "Export",
+				Variant:  "primary",
+				Grow:     true,
+				Disabled: !canExport,
+			}),
+		})
+	}
+	actionBtns = append(actionBtns, pluginapi.UINode{
+		ID:   "btn_add_queue",
+		Kind: pluginapi.UINodeButton,
+		Props: mustProps(pluginapi.UIButtonProps{
+			Label:    "+ Queue",
+			Variant:  "secondary",
+			Disabled: !canExport,
+		}),
+	})
+	if lastOut := lastCompletedOutput(s.QueueItems); lastOut != "" && filepath.IsAbs(lastOut) && filepath.Clean(lastOut) == lastOut && len(lastOut) <= 1024 {
+		actionBtns = append(actionBtns, pluginapi.UINode{
+			ID:   "btn_reveal_last",
+			Kind: pluginapi.UINodeButton,
+			Props: mustProps(pluginapi.UIButtonProps{
+				Label:       "Reveal",
+				Variant:     "secondary",
+				ShellAction: "reveal",
+				ShellPath:   lastOut,
+			}),
+		})
+	}
+
+	kids = append(kids, pluginapi.UINode{
+		ID:   "rail_footer_actions",
+		Kind: pluginapi.UINodeRow,
+		Props: mustProps(pluginapi.UIContainerProps{
+			Gap:   8,
+			Align: "center",
+			Wrap:  true,
+		}),
+		Children: actionBtns,
+	})
+
+	return pluginapi.UINode{
+		ID:   "rail_footer",
+		Kind: pluginapi.UINodeColumn,
+		Props: mustProps(pluginapi.UIContainerProps{
+			Surface:     "ground",
+			Padding:     12,
+			Gap:         8,
+			BorderSides: [4]int{2, 0, 0, 0},
+			BorderToken: "ink",
+		}),
+		Children: kids,
+	}
+}
+
+func lastCompletedOutput(items []queue.Item) string {
+	for i := len(items) - 1; i >= 0; i-- {
+		if items[i].Status == queue.StatusDone && len(items[i].Outputs) > 0 {
+			return items[i].Outputs[0]
+		}
+	}
+	return ""
+}
+
+func renderTrimInspector(s State, ms ModeSession) []pluginapi.UINode {
 	nodes := []pluginapi.UINode{
-		{
-			ID:    "sec_trim_lbl",
-			Kind:  pluginapi.UINodeText,
-			Props: mustProps(pluginapi.UITextProps{Text: "Trim & Merge Options", Variant: "heading"}),
-		},
 		{
 			ID:   "trim_lossless",
 			Kind: pluginapi.UINodeToggle,
@@ -1839,112 +1874,89 @@ func renderTrimInspector(s State, ms ModeSession) []pluginapi.UINode {
 				Checked: s.Opts.LosslessCut,
 			}),
 		},
-		{
+	}
+	if len(ms.InputFiles) >= 2 {
+		nodes = append(nodes, pluginapi.UINode{
 			ID:   "trim_concat_mode",
 			Kind: pluginapi.UINodeSelect,
 			Props: mustProps(pluginapi.UISelectProps{
-				Label:   "Export Behavior",
-				Value:   nonEmptyStr(s.Opts.ConcatMode, "single"),
-				Style:   "dropdown",
-				Options: concatOpts,
+				Label: "Export Mode",
+				Value: nonEmptyStr(s.Opts.ConcatMode, "single"),
+				Style: "dropdown",
+				Options: []pluginapi.SurfaceOption{
+					{Label: "Single Clip / Cut List", Value: "single"},
+					{Label: fmt.Sprintf("Merge %d Queued Files", len(ms.InputFiles)), Value: "concat_files"},
+				},
 			}),
-		},
-		{
-			ID:   "trim_info_txt",
-			Kind: pluginapi.UINodeText,
-			Props: mustProps(pluginapi.UITextProps{
-				Text:     "Click or drag on the filmstrip below, or press I / O during playback to mark IN and OUT.",
-				Variant:  "muted",
-				FontSize: 12,
-			}),
-		},
+		})
 	}
-	return append(nodes, renderOutputSection(s, ms)...)
+	return append(nodes, renderCmdDisclosure(s, ms)...)
 }
 
 func renderStreamsInspector(s State, ms ModeSession) []pluginapi.UINode {
-	subTab := s.StreamsSubTab
-	if subTab != "subtitles" && subTab != "metadata" {
-		subTab = "audio"
+	audioTrackOpts := []pluginapi.SurfaceOption{
+		{Label: "Keep All Audio Tracks", Value: "-1"},
+	}
+	if ms.Probe != nil {
+		for i, a := range ms.Probe.AudioStreams {
+			lbl := fmt.Sprintf("Track %d (%s", i+1, strings.ToUpper(a.Codec))
+			if a.Language != "" {
+				lbl += " · " + a.Language
+			}
+			lbl += ")"
+			audioTrackOpts = append(audioTrackOpts, pluginapi.SurfaceOption{
+				Label: lbl,
+				Value: strconv.Itoa(i),
+			})
+		}
 	}
 
 	nodes := []pluginapi.UINode{
 		{
-			ID:   "streams_subtabs",
-			Kind: pluginapi.UINodeTabs,
-			Props: mustProps(pluginapi.UITabsProps{
-				Active:  subTab,
-				Compact: true,
-				Tabs: []pluginapi.SurfaceOption{
-					{Label: "Audio", Value: "audio"},
-					{Label: "Subtitles", Value: "subtitles"},
-					{Label: "Metadata", Value: "metadata"},
-				},
-			}),
-		},
-	}
-
-	switch subTab {
-	case "audio":
-		audioTrackOpts := []pluginapi.SurfaceOption{
-			{Label: "Keep All Audio Tracks", Value: "-1"},
-		}
-		if ms.Probe != nil {
-			for i, a := range ms.Probe.AudioStreams {
-				lbl := fmt.Sprintf("Track %d (%s", i+1, strings.ToUpper(a.Codec))
-				if a.Language != "" {
-					lbl += " · " + a.Language
-				}
-				lbl += ")"
-				audioTrackOpts = append(audioTrackOpts, pluginapi.SurfaceOption{
-					Label: lbl,
-					Value: strconv.Itoa(i),
-				})
-			}
-		}
-		nodes = append(nodes, pluginapi.UINode{
 			ID:   "st_mute_audio",
 			Kind: pluginapi.UINodeToggle,
 			Props: mustProps(pluginapi.UIToggleProps{
 				Label:   "Mute / Remove Audio (-an)",
 				Checked: s.Opts.MuteAudio,
 			}),
-		})
-		if !s.Opts.MuteAudio {
-			nodes = append(nodes,
-				pluginapi.UINode{
-					ID:   "st_audio_track",
-					Kind: pluginapi.UINodeSelect,
-					Props: mustProps(pluginapi.UISelectProps{
-						Label:   "Audio Track",
-						Value:   strconv.Itoa(s.Opts.AudioTrackIdx),
-						Style:   "dropdown",
-						Options: audioTrackOpts,
-					}),
-				},
-				pluginapi.UINode{
-					ID:   "st_ext_audio",
-					Kind: pluginapi.UINodeFilePicker,
-					Props: mustProps(pluginapi.UIFilePickerProps{
-						Label:      "Replace Audio",
-						Value:      s.Opts.ExternalAudioPath,
-						Mode:       "open",
-						Extensions: []string{"mp3", "m4a", "wav", "flac", "aac", "ogg"},
-					}),
-				},
-				pluginapi.UINode{
-					ID:   "st_loudnorm",
-					Kind: pluginapi.UINodeToggle,
-					Props: mustProps(pluginapi.UIToggleProps{
-						Label:   "Normalize Loudness (EBU R128)",
-						Checked: s.Opts.Loudnorm,
-					}),
-				},
-			)
-		}
+		},
+	}
+	if !s.Opts.MuteAudio {
+		nodes = append(nodes,
+			pluginapi.UINode{
+				ID:   "st_audio_track",
+				Kind: pluginapi.UINodeSelect,
+				Props: mustProps(pluginapi.UISelectProps{
+					Label:   "Audio Track",
+					Value:   strconv.Itoa(s.Opts.AudioTrackIdx),
+					Style:   "dropdown",
+					Options: audioTrackOpts,
+				}),
+			},
+			pluginapi.UINode{
+				ID:   "st_ext_audio",
+				Kind: pluginapi.UINodeFilePicker,
+				Props: mustProps(pluginapi.UIFilePickerProps{
+					Label:      "Replace Audio",
+					Value:      s.Opts.ExternalAudioPath,
+					Mode:       "open",
+					Extensions: []string{"mp3", "m4a", "wav", "flac", "aac", "ogg"},
+				}),
+			},
+			pluginapi.UINode{
+				ID:   "st_loudnorm",
+				Kind: pluginapi.UINodeToggle,
+				Props: mustProps(pluginapi.UIToggleProps{
+					Label:   "Normalize Loudness (EBU R128)",
+					Checked: s.Opts.Loudnorm,
+				}),
+			},
+		)
+	}
 
-	case "subtitles":
-		nodes = append(nodes, pluginapi.UINode{
+	nodes = append(nodes,
+		dividerNode("div_st_sub"),
+		pluginapi.UINode{
 			ID:   "st_sub_mode",
 			Kind: pluginapi.UINodeSelect,
 			Props: mustProps(pluginapi.UISelectProps{
@@ -1958,21 +1970,41 @@ func renderStreamsInspector(s State, ms ModeSession) []pluginapi.UINode {
 					{Label: "Burn-In External Subtitle", Value: "burn"},
 				},
 			}),
+		},
+	)
+	if s.Opts.SubMode == "soft_mux" || s.Opts.SubMode == "burn" {
+		nodes = append(nodes, pluginapi.UINode{
+			ID:   "st_ext_sub",
+			Kind: pluginapi.UINodeFilePicker,
+			Props: mustProps(pluginapi.UIFilePickerProps{
+				Label:      "Subtitle File",
+				Value:      s.Opts.ExternalSubPath,
+				Mode:       "open",
+				Extensions: []string{"srt", "vtt", "ass"},
+			}),
 		})
-		if s.Opts.SubMode == "soft_mux" || s.Opts.SubMode == "burn" {
-			nodes = append(nodes, pluginapi.UINode{
-				ID:   "st_ext_sub",
-				Kind: pluginapi.UINodeFilePicker,
-				Props: mustProps(pluginapi.UIFilePickerProps{
-					Label:      "Subtitle File",
-					Value:      s.Opts.ExternalSubPath,
-					Mode:       "open",
-					Extensions: []string{"srt", "vtt", "ass"},
-				}),
-			})
-		}
+	}
 
-	case "metadata":
+	metaIcon := "chevron-down"
+	metaLabel := "Metadata"
+	if s.StreamsShowMetadata {
+		metaIcon = "chevron-up"
+		metaLabel = "Hide Metadata"
+	}
+	nodes = append(nodes,
+		dividerNode("div_st_meta"),
+		pluginapi.UINode{
+			ID:   "btn_meta_toggle",
+			Kind: pluginapi.UINodeButton,
+			Props: mustProps(pluginapi.UIButtonProps{
+				Label:    metaLabel,
+				Icon:     metaIcon,
+				Variant:  "ghost",
+				Selected: s.StreamsShowMetadata,
+			}),
+		},
+	)
+	if s.StreamsShowMetadata {
 		nodes = append(nodes,
 			pluginapi.UINode{
 				ID:   "st_strip_meta",
@@ -2001,17 +2033,12 @@ func renderStreamsInspector(s State, ms ModeSession) []pluginapi.UINode {
 		)
 	}
 
-	return append(nodes, renderOutputSection(s, ms)...)
+	return append(nodes, renderCmdDisclosure(s, ms)...)
 }
 
 func renderFramesInspector(s State, ms ModeSession) []pluginapi.UINode {
 	op := nonEmptyStr(s.Opts.FramesOp, "gif")
 	nodes := []pluginapi.UINode{
-		{
-			ID:    "sec_frames_lbl",
-			Kind:  pluginapi.UINodeText,
-			Props: mustProps(pluginapi.UITextProps{Text: "GIF, Frames & Contact Sheet", Variant: "heading"}),
-		},
 		{
 			ID:   "fr_op",
 			Kind: pluginapi.UINodeSelect,
@@ -2110,7 +2137,7 @@ func renderFramesInspector(s State, ms ModeSession) []pluginapi.UINode {
 			},
 		)
 	}
-	return append(nodes, renderOutputSection(s, ms)...)
+	return append(nodes, renderCmdDisclosure(s, ms)...)
 }
 
 func renderQueuePanel(s State) pluginapi.UINode {
@@ -2127,84 +2154,85 @@ func renderQueuePanel(s State) pluginapi.UINode {
 			hasClearable = true
 		}
 	}
-	controls := pluginapi.UINode{
-		ID:   "q_controls",
-		Kind: pluginapi.UINodeRow,
-		Props: mustProps(pluginapi.UIContainerProps{
-			Wrap: true,
-			Gap:  6,
-		}),
-		Children: []pluginapi.UINode{
-			{
-				ID:   "btn_start_queue",
-				Kind: pluginapi.UINodeButton,
-				Props: mustProps(pluginapi.UIButtonProps{
-					Label:    "Start",
-					Variant:  "primary",
-					Disabled: s.QueueRunning || len(s.QueueItems) == 0,
-				}),
-			},
-			{
-				ID:   "btn_cancel_queue",
-				Kind: pluginapi.UINodeButton,
-				Props: mustProps(pluginapi.UIButtonProps{
-					Label:    "Cancel",
-					Variant:  "danger",
-					Disabled: !s.QueueRunning,
-				}),
-			},
-			{
-				ID:   "btn_retry_failed",
-				Kind: pluginapi.UINodeButton,
-				Props: mustProps(pluginapi.UIButtonProps{
-					Label:    "Retry Failed",
-					Variant:  "secondary",
-					Disabled: !hasRetryable,
-				}),
-			},
-			{
-				ID:   "btn_clear_done",
-				Kind: pluginapi.UINodeButton,
-				Props: mustProps(pluginapi.UIButtonProps{
-					Label:    "Clear Done",
-					Variant:  "ghost",
-					Disabled: !hasClearable,
-				}),
-			},
-		},
+
+	var ctrlBtns []pluginapi.UINode
+	if s.QueueRunning {
+		ctrlBtns = append(ctrlBtns, pluginapi.UINode{
+			ID:   "btn_cancel_queue",
+			Kind: pluginapi.UINodeButton,
+			Props: mustProps(pluginapi.UIButtonProps{
+				Label:   "Cancel",
+				Variant: "danger",
+			}),
+		})
+	} else if len(s.QueueItems) > 0 {
+		ctrlBtns = append(ctrlBtns, pluginapi.UINode{
+			ID:   "btn_start_queue",
+			Kind: pluginapi.UINodeButton,
+			Props: mustProps(pluginapi.UIButtonProps{
+				Label:   "Start",
+				Variant: "primary",
+			}),
+		})
+	}
+	if hasRetryable {
+		ctrlBtns = append(ctrlBtns, pluginapi.UINode{
+			ID:   "btn_retry_failed",
+			Kind: pluginapi.UINodeButton,
+			Props: mustProps(pluginapi.UIButtonProps{
+				Label:   "Retry Failed",
+				Variant: "secondary",
+			}),
+		})
+	}
+	if hasClearable {
+		ctrlBtns = append(ctrlBtns, pluginapi.UINode{
+			ID:   "btn_clear_done",
+			Kind: pluginapi.UINodeButton,
+			Props: mustProps(pluginapi.UIButtonProps{
+				Label:   "Clear Done",
+				Variant: "ghost",
+			}),
+		})
+	}
+
+	var panelChildren []pluginapi.UINode
+	if len(ctrlBtns) > 0 {
+		panelChildren = append(panelChildren, pluginapi.UINode{
+			ID:       "q_controls",
+			Kind:     pluginapi.UINodeRow,
+			Props:    mustProps(pluginapi.UIContainerProps{Wrap: true, Gap: 6}),
+			Children: ctrlBtns,
+		})
 	}
 
 	if len(s.QueueItems) == 0 {
-		return pluginapi.UINode{
-			ID:   "queue_panel",
-			Kind: pluginapi.UINodeColumn,
-			Props: mustProps(pluginapi.UIContainerProps{
-				Gap: 10,
+		panelChildren = append(panelChildren, pluginapi.UINode{
+			ID:   "queue_empty",
+			Kind: pluginapi.UINodeText,
+			Props: mustProps(pluginapi.UITextProps{
+				Text:     "No jobs queued. Click Export or + Queue below.",
+				Variant:  "muted",
+				FontSize: 12,
 			}),
-			Children: []pluginapi.UINode{
-				controls,
-				{
-					ID:   "queue_empty",
-					Kind: pluginapi.UINodeEmpty,
-					Props: mustProps(pluginapi.UIEmptyProps{
-						Title:    "Queue is empty",
-						Subtitle: "Click + Queue or Export to process files.",
-					}),
-				},
-			},
+		})
+		return pluginapi.UINode{
+			ID:       "queue_panel",
+			Kind:     pluginapi.UINodeColumn,
+			Props:    mustProps(pluginapi.UIContainerProps{Gap: 10}),
+			Children: panelChildren,
 		}
 	}
 
-	rows := make([]pluginapi.UINode, 0, len(s.QueueItems))
 	for _, it := range s.QueueItems {
-		rows = append(rows, renderQueueItem(it))
+		panelChildren = append(panelChildren, renderQueueItem(it))
 	}
 
 	return pluginapi.UINode{
 		ID:       "queue_panel",
 		Kind:     pluginapi.UINodeColumn,
-		Props:    mustProps(pluginapi.UIContainerProps{Gap: 10}),
-		Children: append([]pluginapi.UINode{controls}, rows...),
+		Props:    mustProps(pluginapi.UIContainerProps{Gap: 6}),
+		Children: panelChildren,
 	}
 }
 
@@ -2247,6 +2275,7 @@ func renderQueueItem(it queue.Item) pluginapi.UINode {
 			Props: mustProps(pluginapi.UITextProps{
 				Text:       it.Label,
 				Variant:    "muted",
+				FontSize:   12,
 				SingleLine: true,
 			}),
 		})
@@ -2281,6 +2310,7 @@ func renderQueueItem(it queue.Item) pluginapi.UINode {
 			Props: mustProps(pluginapi.UIButtonProps{
 				Label:       "Reveal",
 				Variant:     "secondary",
+				Height:      28,
 				ShellAction: "reveal",
 				ShellPath:   it.Outputs[0],
 			}),
@@ -2293,6 +2323,7 @@ func renderQueueItem(it queue.Item) pluginapi.UINode {
 			Props: mustProps(pluginapi.UIButtonProps{
 				Label:   "Remove",
 				Variant: "ghost",
+				Height:  28,
 			}),
 		})
 	}
@@ -2309,10 +2340,12 @@ func renderQueueItem(it queue.Item) pluginapi.UINode {
 		ID:   "qi_" + it.ID,
 		Kind: pluginapi.UINodeColumn,
 		Props: mustProps(pluginapi.UIContainerProps{
-			Surface: "ground",
-			Border:  true,
-			Padding: 8,
-			Gap:     4,
+			Surface:     "paper",
+			BorderSides: [4]int{0, 0, 1, 0},
+			BorderToken: "quiet",
+			PaddingV:    8,
+			PaddingH:    4,
+			Gap:         4,
 		}),
 		Children: kids,
 	}
@@ -2350,18 +2383,11 @@ func renderDeckTimeGroup(s State, ms ModeSession, includeClipBadge bool) plugina
 	}
 	if includeClipBadge {
 		clipDur := maxFloat(0, ms.EndSec-ms.StartSec)
-		clipBadgeText := "CLIP " + FormatTimestamp(clipDur)
-		if ms.Probe != nil {
-			estBytes, _, ok := engine.EstimateOutputBytes(ms.Probe, s.Mode, s.Opts, clipDur)
-			if ok && estBytes > 0 {
-				clipBadgeText = fmt.Sprintf("CLIP %s · Est. %s", FormatTimestamp(clipDur), formatBytesHuman(estBytes))
-			}
-		}
 		kids = append(kids, pluginapi.UINode{
 			ID:   "tl_clip_badge",
 			Kind: pluginapi.UINodeText,
 			Props: mustProps(pluginapi.UITextProps{
-				Text:        clipBadgeText,
+				Text:        "CLIP " + FormatTimestamp(clipDur),
 				Variant:     "muted",
 				FontSize:    12,
 				TabularNums: true,
@@ -2456,7 +2482,7 @@ func renderDeckToolsGroup(s State, ms ModeSession, includeLoop, includeHideBtn b
 			Props: mustProps(pluginapi.UIButtonProps{
 				Label:    "Loop",
 				Icon:     "repeat",
-				Variant:  "secondary",
+				Variant:  "ghost",
 				Selected: ms.LoopSelection,
 				Height:   28,
 				PaddingX: 8,
@@ -2477,7 +2503,7 @@ func renderDeckToolsGroup(s State, ms ModeSession, includeLoop, includeHideBtn b
 				Kind: pluginapi.UINodeButton,
 				Props: mustProps(pluginapi.UIButtonProps{
 					Label:    fitLabel,
-					Variant:  "secondary",
+					Variant:  "ghost",
 					Selected: ms.EffectiveVideoFit() == "cover",
 					Height:   28,
 					PaddingX: 8,
@@ -2490,12 +2516,12 @@ func renderDeckToolsGroup(s State, ms ModeSession, includeLoop, includeHideBtn b
 				ID:   "btn_snapshot_hd",
 				Kind: pluginapi.UINodeButton,
 				Props: mustProps(pluginapi.UIButtonProps{
-					Label:    "HD",
+					Label:    "Save HD Snapshot",
 					Icon:     "camera",
-					Variant:  "secondary",
+					IconOnly: true,
+					Variant:  "ghost",
+					Width:    28,
 					Height:   28,
-					PaddingX: 8,
-					PaddingY: 3,
 					Disabled: !s.HasFFmpeg || disabled,
 					Tooltip:  "Save HD PNG snapshot at playhead (S)",
 				}),
@@ -2504,9 +2530,10 @@ func renderDeckToolsGroup(s State, ms ModeSession, includeLoop, includeHideBtn b
 				ID:   "btn_fullscreen",
 				Kind: pluginapi.UINodeButton,
 				Props: mustProps(pluginapi.UIButtonProps{
+					Label:    "Fullscreen",
 					Icon:     "maximize",
 					IconOnly: true,
-					Variant:  "secondary",
+					Variant:  "ghost",
 					Width:    28,
 					Height:   28,
 					Disabled: disabled || !ms.PreviewLoaded || ms.ProxyLoading || ms.ProxyRequired,
@@ -2524,9 +2551,10 @@ func renderDeckToolsGroup(s State, ms ModeSession, includeLoop, includeHideBtn b
 			ID:   "btn_deck_toggle",
 			Kind: pluginapi.UINodeButton,
 			Props: mustProps(pluginapi.UIButtonProps{
+				Label:    tip,
 				Icon:     "chevron-down",
 				IconOnly: true,
-				Variant:  "secondary",
+				Variant:  "ghost",
 				Width:    28,
 				Height:   28,
 				Tooltip:  tip,
@@ -2595,7 +2623,7 @@ func renderCollapsedTimelineDeck(s State, ms ModeSession) pluginapi.UINode {
 				Props: mustProps(pluginapi.UIButtonProps{
 					Label:    showLabel,
 					Icon:     "chevron-up",
-					Variant:  "secondary",
+					Variant:  "ghost",
 					Height:   28,
 					PaddingX: 10,
 					PaddingY: 3,
@@ -2639,7 +2667,7 @@ func renderPlaybackDeck(s State, ms ModeSession) pluginapi.UINode {
 						ID:   "btn_skip_back",
 						Kind: pluginapi.UINodeButton,
 						Props: mustProps(pluginapi.UIButtonProps{
-							Label: "-5s", Variant: "secondary", Height: 28, PaddingX: 7, PaddingY: 3, Disabled: disabled,
+							Label: "-5s", Variant: "ghost", Height: 28, PaddingX: 7, PaddingY: 3, Disabled: disabled,
 							Tooltip: "Back 5 seconds (J)",
 						}),
 					},
@@ -2655,7 +2683,7 @@ func renderPlaybackDeck(s State, ms ModeSession) pluginapi.UINode {
 						ID:   "btn_skip_fwd",
 						Kind: pluginapi.UINodeButton,
 						Props: mustProps(pluginapi.UIButtonProps{
-							Label: "+5s", Variant: "secondary", Height: 28, PaddingX: 7, PaddingY: 3, Disabled: disabled,
+							Label: "+5s", Variant: "ghost", Height: 28, PaddingX: 7, PaddingY: 3, Disabled: disabled,
 							Tooltip: "Forward 5 seconds (L)",
 						}),
 					},
@@ -2717,18 +2745,10 @@ func renderTrimDeck(s State, ms ModeSession) pluginapi.UINode {
 				}),
 				Children: []pluginapi.UINode{
 					{
-						ID:   "btn_jump_in",
-						Kind: pluginapi.UINodeButton,
-						Props: mustProps(pluginapi.UIButtonProps{
-							Icon: "skip-back", IconOnly: true, Variant: "secondary", Width: 28, Height: 28, Disabled: transportDisabled,
-							Tooltip: "Jump to IN (Home)",
-						}),
-					},
-					{
 						ID:   "btn_skip_back",
 						Kind: pluginapi.UINodeButton,
 						Props: mustProps(pluginapi.UIButtonProps{
-							Label: "-5s", Variant: "secondary", Height: 28, PaddingX: 7, PaddingY: 3, Disabled: transportDisabled,
+							Label: "-5s", Variant: "ghost", Height: 28, PaddingX: 7, PaddingY: 3, Disabled: transportDisabled,
 							Tooltip: "Back 5 seconds (J)",
 						}),
 					},
@@ -2736,7 +2756,7 @@ func renderTrimDeck(s State, ms ModeSession) pluginapi.UINode {
 						ID:   "btn_step_back",
 						Kind: pluginapi.UINodeButton,
 						Props: mustProps(pluginapi.UIButtonProps{
-							Icon: "step-back", IconOnly: true, Variant: "secondary", Width: 28, Height: 28, Disabled: transportDisabled,
+							Label: "Previous Frame", Icon: "step-back", IconOnly: true, Variant: "ghost", Width: 28, Height: 28, Disabled: transportDisabled,
 							Tooltip: "Previous Frame (,)",
 						}),
 					},
@@ -2752,7 +2772,7 @@ func renderTrimDeck(s State, ms ModeSession) pluginapi.UINode {
 						ID:   "btn_step_fwd",
 						Kind: pluginapi.UINodeButton,
 						Props: mustProps(pluginapi.UIButtonProps{
-							Icon: "step-forward", IconOnly: true, Variant: "secondary", Width: 28, Height: 28, Disabled: transportDisabled,
+							Label: "Next Frame", Icon: "step-forward", IconOnly: true, Variant: "ghost", Width: 28, Height: 28, Disabled: transportDisabled,
 							Tooltip: "Next Frame (.)",
 						}),
 					},
@@ -2760,16 +2780,8 @@ func renderTrimDeck(s State, ms ModeSession) pluginapi.UINode {
 						ID:   "btn_skip_fwd",
 						Kind: pluginapi.UINodeButton,
 						Props: mustProps(pluginapi.UIButtonProps{
-							Label: "+5s", Variant: "secondary", Height: 28, PaddingX: 7, PaddingY: 3, Disabled: transportDisabled,
+							Label: "+5s", Variant: "ghost", Height: 28, PaddingX: 7, PaddingY: 3, Disabled: transportDisabled,
 							Tooltip: "Forward 5 seconds (L)",
-						}),
-					},
-					{
-						ID:   "btn_jump_out",
-						Kind: pluginapi.UINodeButton,
-						Props: mustProps(pluginapi.UIButtonProps{
-							Icon: "skip-forward", IconOnly: true, Variant: "secondary", Width: 28, Height: 28, Disabled: transportDisabled,
-							Tooltip: "Jump to OUT (End)",
 						}),
 					},
 				},
@@ -2786,7 +2798,7 @@ func renderTrimDeck(s State, ms ModeSession) pluginapi.UINode {
 			Props: mustProps(pluginapi.UIButtonProps{
 				Label:    "+ Clip",
 				Variant:  "secondary",
-				Height:   26,
+				Height:   28,
 				PaddingX: 8,
 				PaddingY: 3,
 				Disabled: disabled,
@@ -2798,8 +2810,8 @@ func renderTrimDeck(s State, ms ModeSession) pluginapi.UINode {
 				Kind: pluginapi.UINodeButton,
 				Props: mustProps(pluginapi.UIButtonProps{
 					Label:    fmt.Sprintf("Split %d Chapters", len(chapters)),
-					Variant:  "secondary",
-					Height:   26,
+					Variant:  "ghost",
+					Height:   28,
 					PaddingX: 8,
 					PaddingY: 3,
 					Disabled: disabled,
@@ -2813,7 +2825,7 @@ func renderTrimDeck(s State, ms ModeSession) pluginapi.UINode {
 		Props: mustProps(pluginapi.UIButtonProps{
 			Label:    "Reset",
 			Variant:  "ghost",
-			Height:   26,
+			Height:   28,
 			PaddingX: 8,
 			PaddingY: 3,
 			Disabled: disabled,
@@ -2840,15 +2852,10 @@ func renderTrimDeck(s State, ms ModeSession) pluginapi.UINode {
 				}),
 				Children: []pluginapi.UINode{
 					{
-						ID:    "tl_in_lbl",
-						Kind:  pluginapi.UINodeText,
-						Props: mustProps(pluginapi.UITextProps{Text: "IN", Variant: "muted", FontWeight: 700}),
-					},
-					{
 						ID:   "btn_mark_in",
 						Kind: pluginapi.UINodeButton,
 						Props: mustProps(pluginapi.UIButtonProps{
-							Label: "[ IN", Variant: "secondary", Height: 26, PaddingX: 7, PaddingY: 3, Disabled: disabled,
+							Label: "[ IN", Variant: "ghost", Height: 28, PaddingX: 7, PaddingY: 3, Disabled: disabled,
 							Tooltip: "Set IN point at playhead (I)",
 						}),
 					},
@@ -2860,20 +2867,6 @@ func renderTrimDeck(s State, ms ModeSession) pluginapi.UINode {
 							Placeholder: "00:00",
 							Width:       68,
 							Disabled:    disabled,
-						}),
-					},
-					{
-						ID:   "btn_start_minus",
-						Kind: pluginapi.UINodeButton,
-						Props: mustProps(pluginapi.UIButtonProps{
-							Label: "-1s", Variant: "ghost", Height: 26, PaddingX: 6, PaddingY: 3, Disabled: disabled,
-						}),
-					},
-					{
-						ID:   "btn_start_plus",
-						Kind: pluginapi.UINodeButton,
-						Props: mustProps(pluginapi.UIButtonProps{
-							Label: "+1s", Variant: "ghost", Height: 26, PaddingX: 6, PaddingY: 3, Disabled: disabled,
 						}),
 					},
 				},
@@ -2899,20 +2892,6 @@ func renderTrimDeck(s State, ms ModeSession) pluginapi.UINode {
 				}),
 				Children: []pluginapi.UINode{
 					{
-						ID:   "btn_end_minus",
-						Kind: pluginapi.UINodeButton,
-						Props: mustProps(pluginapi.UIButtonProps{
-							Label: "-1s", Variant: "ghost", Height: 26, PaddingX: 6, PaddingY: 3, Disabled: disabled,
-						}),
-					},
-					{
-						ID:   "btn_end_plus",
-						Kind: pluginapi.UINodeButton,
-						Props: mustProps(pluginapi.UIButtonProps{
-							Label: "+1s", Variant: "ghost", Height: 26, PaddingX: 6, PaddingY: 3, Disabled: disabled,
-						}),
-					},
-					{
 						ID:   "time_end_input",
 						Kind: pluginapi.UINodeTextInput,
 						Props: mustProps(pluginapi.UITextInputProps{
@@ -2926,14 +2905,9 @@ func renderTrimDeck(s State, ms ModeSession) pluginapi.UINode {
 						ID:   "btn_mark_out",
 						Kind: pluginapi.UINodeButton,
 						Props: mustProps(pluginapi.UIButtonProps{
-							Label: "OUT ]", Variant: "secondary", Height: 26, PaddingX: 7, PaddingY: 3, Disabled: disabled,
+							Label: "OUT ]", Variant: "ghost", Height: 28, PaddingX: 7, PaddingY: 3, Disabled: disabled,
 							Tooltip: "Set OUT point at playhead (O)",
 						}),
-					},
-					{
-						ID:    "tl_out_lbl",
-						Kind:  pluginapi.UINodeText,
-						Props: mustProps(pluginapi.UITextProps{Text: "OUT", Variant: "muted", FontWeight: 700}),
 					},
 				},
 			},
@@ -2952,7 +2926,8 @@ func renderTrimDeck(s State, ms ModeSession) pluginapi.UINode {
 					Kind: pluginapi.UINodeButton,
 					Props: mustProps(pluginapi.UIButtonProps{
 						Label:   fmt.Sprintf("%s (%s–%s)", cl.Title, FormatTimestamp(cl.StartSec), FormatTimestamp(cl.EndSec)),
-						Variant: "secondary",
+						Variant: "ghost",
+						Height:  28,
 					}),
 				},
 				pluginapi.UINode{
@@ -2961,6 +2936,7 @@ func renderTrimDeck(s State, ms ModeSession) pluginapi.UINode {
 					Props: mustProps(pluginapi.UIButtonProps{
 						Label:   "×",
 						Variant: "ghost",
+						Height:  28,
 					}),
 				},
 			)
@@ -2989,16 +2965,16 @@ func renderTrimDeck(s State, ms ModeSession) pluginapi.UINode {
 	}
 }
 
-func crfQualityHint(crf int) string {
+func crfShortTier(crf int) string {
 	switch {
 	case crf <= 18:
-		return "Visually lossless — largest output file"
+		return "High Quality"
 	case crf <= 23:
-		return "Balanced quality — recommended for most videos"
+		return "Balanced"
 	case crf <= 28:
-		return "Compact file size — good for web sharing"
+		return "Compact"
 	default:
-		return "Aggressive compression — smallest file size"
+		return "Smallest"
 	}
 }
 

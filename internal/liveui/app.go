@@ -149,15 +149,16 @@ type State struct {
 	ActiveTab string // "inspector", "files", "queue"
 	Mode      string // convert, trim, streams, frames
 
-	// Studio sidebar & sub-tabs
-	ConvertSubTab    string // "presets", "format", "quality", "output"
-	ConvertMediaKind string // "video", "audio"
-	StreamsSubTab    string // "audio", "subtitles", "metadata"
-	RailWidth        float32
-	RailCollapsed    bool
-	DeckCollapsed    bool
-	ShowCmdPreview   bool
-	FullscreenOpen   bool
+	// Studio sidebar & progressive disclosures
+	FilesExpanded       bool
+	ConvertMediaKind    string // "video", "audio"
+	ConvertShowAdvanced bool
+	StreamsShowMetadata bool
+	RailWidth           float32
+	RailCollapsed       bool
+	DeckCollapsed       bool
+	ShowCmdPreview      bool
+	FullscreenOpen      bool
 
 	// Helpers & settings
 	Settings           map[string]string
@@ -335,10 +336,8 @@ func NewApp(dataDir string) *App {
 			ViewportH:          708,
 			ActiveTab:          "inspector",
 			Mode:               engine.ModeConvert,
-			ConvertSubTab:      "presets",
 			ConvertMediaKind:   "video",
-			StreamsSubTab:      "audio",
-			RailWidth:          300,
+			RailWidth:          320,
 			VideoPreviewMode:   VideoPreviewAuto,
 			TimelineFilmstrip:  true,
 			PreviewProxyPolicy: ProxyPolicyAuto,
@@ -652,15 +651,31 @@ func (a *App) Event(ctx context.Context, ev pluginapi.UIEvent, session *pluginap
 		}
 	case "main_tabs":
 		if ev.Kind == pluginapi.UIEventSelect && ev.Value != "" {
-			s.ActiveTab = ev.Value
+			if ev.Value == "queue" {
+				s.ActiveTab = "queue"
+			} else {
+				s.ActiveTab = "inspector"
+			}
 		}
-	case "conv_subtabs":
-		if ev.Kind == pluginapi.UIEventSelect && ev.Value != "" {
-			s.ConvertSubTab = ev.Value
+	case "btn_files_toggle":
+		s.FilesExpanded = !s.FilesExpanded
+	case "btn_conv_adv_toggle":
+		s.ConvertShowAdvanced = !s.ConvertShowAdvanced
+	case "btn_meta_toggle":
+		s.StreamsShowMetadata = !s.StreamsShowMetadata
+	case "btn_prev_media":
+		if ms.ActiveFileIdx > 0 {
+			ms.ActiveFileIdx--
+			a.mu.Unlock()
+			a.probeActiveFile(ctx, activeMode)
+			return nil
 		}
-	case "streams_subtabs":
-		if ev.Kind == pluginapi.UIEventSelect && ev.Value != "" {
-			s.StreamsSubTab = ev.Value
+	case "btn_next_media":
+		if ms.ActiveFileIdx < len(ms.InputFiles)-1 {
+			ms.ActiveFileIdx++
+			a.mu.Unlock()
+			a.probeActiveFile(ctx, activeMode)
+			return nil
 		}
 
 	case "btn_pick_media", "stage_empty":
