@@ -90,6 +90,11 @@ func RenderTree(s State) pluginapi.UITree {
 				Gap:       0,
 				Fill:      true,
 				Shortcuts: []string{"Space", "k", "j", "l", "i", "o", "Home", "End", ",", ".", "m", "s", "f", "Shift+l", "Escape"},
+				FileDrop: &pluginapi.UIFileDropProps{
+					Extensions: mediaExtensions,
+					Multiple:   true,
+					Hint:       "Drop video or audio files to load",
+				},
 			}),
 			Children: rootChildren,
 		},
@@ -484,13 +489,13 @@ func dividerNode(id string) pluginapi.UINode {
 func modeEmptyCopy(mode string) (string, string) {
 	switch normalizeMode(mode) {
 	case engine.ModeTrim:
-		return "Trim & Merge", "Choose media to trim on the filmstrip or merge clips."
+		return "Trim & Merge", "Drop or choose media to trim on the filmstrip or merge clips."
 	case engine.ModeStreams:
-		return "Audio & Subs", "Choose media to swap audio, subtitles, or metadata."
+		return "Audio & Subs", "Drop or choose media to swap audio, subtitles, or metadata."
 	case engine.ModeFrames:
-		return "GIF & Frames", "Choose a video to create GIFs, WebP, or frame sheets."
+		return "GIF & Frames", "Drop or choose a video to create GIFs, WebP, or frame sheets."
 	default:
-		return "Convert & Compress", "Choose a video or audio file to convert."
+		return "Convert & Compress", "Drop or choose a video or audio file to convert."
 	}
 }
 
@@ -1200,7 +1205,7 @@ func renderInspectorSidebar(s State, ms ModeSession) pluginapi.UINode {
 	if activeTab == "queue" {
 		scrollChildren = append(scrollChildren, renderQueuePanel(s))
 	} else {
-		scrollChildren = append(scrollChildren, renderFilesDrawer(ms, s.FilesExpanded)...)
+		scrollChildren = append(scrollChildren, renderFilesDrawer(ms, s.FilesExpanded))
 		scrollChildren = append(scrollChildren, dividerNode("div_files"))
 		scrollChildren = append(scrollChildren, renderInspectorPanel(s, ms))
 	}
@@ -1252,7 +1257,7 @@ func renderInspectorSidebar(s State, ms ModeSession) pluginapi.UINode {
 	}
 }
 
-func renderFilesDrawer(ms ModeSession, expanded bool) []pluginapi.UINode {
+func renderFilesDrawer(ms ModeSession, expanded bool) pluginapi.UINode {
 	toggleIcon := "chevron-down"
 	if expanded {
 		toggleIcon = "chevron-up"
@@ -1289,6 +1294,22 @@ func renderFilesDrawer(ms ModeSession, expanded bool) []pluginapi.UINode {
 		})
 	}
 
+	wrapFilesDrawer := func(children []pluginapi.UINode) pluginapi.UINode {
+		return pluginapi.UINode{
+			ID:   "files_drawer",
+			Kind: pluginapi.UINodeColumn,
+			Props: mustProps(pluginapi.UIContainerProps{
+				Gap: 8,
+				FileDrop: &pluginapi.UIFileDropProps{
+					Extensions: mediaExtensions,
+					Multiple:   true,
+					Hint:       "Drop media files to add to list",
+				},
+			}),
+			Children: children,
+		}
+	}
+
 	nodes := []pluginapi.UINode{
 		{
 			ID:   "files_hdr_row",
@@ -1302,7 +1323,7 @@ func renderFilesDrawer(ms ModeSession, expanded bool) []pluginapi.UINode {
 		},
 	}
 	if !expanded {
-		return nodes
+		return wrapFilesDrawer(nodes)
 	}
 
 	nodes = append(nodes, pluginapi.UINode{
@@ -1330,7 +1351,7 @@ func renderFilesDrawer(ms ModeSession, expanded bool) []pluginapi.UINode {
 				FontSize: 12,
 			}),
 		})
-		return nodes
+		return wrapFilesDrawer(nodes)
 	}
 
 	for i, path := range ms.InputFiles {
@@ -1383,7 +1404,7 @@ func renderFilesDrawer(ms ModeSession, expanded bool) []pluginapi.UINode {
 			},
 		})
 	}
-	return nodes
+	return wrapFilesDrawer(nodes)
 }
 
 func renderInspectorPanel(s State, ms ModeSession) pluginapi.UINode {

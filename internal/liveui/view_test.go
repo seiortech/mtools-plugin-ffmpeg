@@ -970,3 +970,92 @@ func TestStructuredLogsEmittedDuringOpenEventAndClose(t *testing.T) {
 		}
 	}
 }
+
+func TestFFmpegFileDropSupport(t *testing.T) {
+	app := NewApp(t.TempDir())
+	ctx := context.Background()
+	tr, err := app.Open(ctx, pluginapi.UIOpenParams{Tool: "ffmpeg", Viewport: pluginapi.UIViewport{Width: 1180, Height: 760}}, nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close(ctx) })
+
+	if tr.Rev == 0 {
+		tr.Rev = 1
+	}
+	if err := tr.Validate(); err != nil {
+		t.Fatalf("expected valid initial tree with FileDrop, got %v", err)
+	}
+	rootProps, err := pluginapi.DecodeProps[pluginapi.UIContainerProps](tr.Root)
+	if err != nil || rootProps.FileDrop == nil || !rootProps.FileDrop.Multiple || len(rootProps.FileDrop.Extensions) == 0 {
+		t.Fatalf("expected root FileDrop props, got %+v (err=%v)", rootProps.FileDrop, err)
+	}
+	drawerNode, ok := findNodeByID(tr.Root, "files_drawer")
+	if !ok {
+		t.Fatalf("expected files_drawer node")
+	}
+	drawerProps, err := pluginapi.DecodeProps[pluginapi.UIContainerProps](drawerNode)
+	if err != nil || drawerProps.FileDrop == nil || !drawerProps.FileDrop.Multiple {
+		t.Fatalf("expected files_drawer FileDrop props, got %+v (err=%v)", drawerProps.FileDrop, err)
+	}
+
+	// 1. Drop onto root replaces InputFiles and sets ActiveFileIdx=0.
+	if err := app.Event(ctx, pluginapi.UIEvent{
+		Rev:   1,
+		Node:  "root",
+		Kind:  pluginapi.UIEventFileDrop,
+		Value: "/tmp/first.mp4\n/tmp/second.mkv",
+	}, nil); err != nil {
+		t.Fatalf("root file_drop event: %v", err)
+	}
+	app.mu.Lock()
+	ms := app.state.SessionFor(engine.ModeConvert)
+	gotFiles := append([]string(nil), ms.InputFiles...)
+	gotIdx := ms.ActiveFileIdx
+	app.mu.Unlock()
+	if len(gotFiles) != 2 || gotFiles[0] != "/tmp/first.mp4" || gotFiles[1] != "/tmp/second.mkv" || gotIdx != 0 {
+		t.Fatalf("unexpected files after root drop: files=%v idx=%d", gotFiles, gotIdx)
+	}
+
+	// Cancel loading state so subsequent drop is not suppressed.
+	app.mu.Lock()
+	app.cancelLoadingLocked(engine.ModeConvert)
+	app.mu.Unlock()
+
+	// 2. Drop onto files_drawer appends unique paths and auto-expands FilesExpanded.
+	if err := app.Event(ctx, pluginapi.UIEvent{
+		Rev:   2,
+		Node:  "files_drawer",
+		Kind:  pluginapi.UIEventFileDrop,
+		Value: "/tmp/second.mkv\n/tmp/third.mov",
+	}, nil); err != nil {
+		t.Fatalf("files_drawer file_drop event: %v", err)
+	}
+	app.mu.Lock()
+	ms = app.state.SessionFor(engine.ModeConvert)
+	gotFiles = append([]string(nil), ms.InputFiles...)
+	expanded := app.state.FilesExpanded
+	// Simulate active media loading: drops must be ignored while loading.
+	ms.ProbeLoading = true
+	app.mu.Unlock()
+
+	if len(gotFiles) != 3 || gotFiles[2] != "/tmp/third.mov" || !expanded {
+		t.Fatalf("expected deduplicated append + FilesExpanded=true, got files=%v expanded=%v", gotFiles, expanded)
+	}
+
+	if err := app.Event(ctx, pluginapi.UIEvent{
+		Rev:   3,
+		Node:  "root",
+		Kind:  pluginapi.UIEventFileDrop,
+		Value: "/tmp/ignored.mp4",
+	}, nil); err != nil {
+		t.Fatalf("loading-state file_drop event: %v", err)
+	}
+	app.mu.Lock()
+	ms = app.state.SessionFor(engine.ModeConvert)
+	gotAfterLoading := append([]string(nil), ms.InputFiles...)
+	app.mu.Unlock()
+	if len(gotAfterLoading) != 3 {
+		t.Fatalf("expected file_drop ignored while IsMediaLoading, got %v", gotAfterLoading)
+	}
+}

@@ -631,6 +631,17 @@ func (a *App) Event(ctx context.Context, ev pluginapi.UIEvent, session *pluginap
 				a.mu.Unlock()
 				return nil
 			}
+		case pluginapi.UIEventFileDrop:
+			paths := parsePickedPaths(ev.Value)
+			if len(paths) > 0 {
+				log.Info("media dropped", "mode", activeMode, "count", len(paths), "active", filepath.Base(paths[0]))
+				ms.InputFiles = paths
+				ms.ActiveFileIdx = 0
+				s.ErrorMsg = ""
+				a.mu.Unlock()
+				a.probeActiveFile(ctx, activeMode)
+				return nil
+			}
 		}
 
 	case "main_split":
@@ -700,6 +711,25 @@ func (a *App) Event(ctx context.Context, ev pluginapi.UIEvent, session *pluginap
 				a.mu.Unlock()
 				a.probeActiveFile(ctx, activeMode)
 				return nil
+			}
+		}
+	case "files_drawer":
+		if ev.Kind == pluginapi.UIEventFileDrop {
+			paths := parsePickedPaths(ev.Value)
+			if len(paths) > 0 {
+				hadNone := len(ms.InputFiles) == 0
+				ms.InputFiles = appendUniquePaths(ms.InputFiles, paths)
+				if len(ms.InputFiles) > 1 {
+					s.FilesExpanded = true
+				}
+				s.ErrorMsg = ""
+				log.Info("media dropped to files drawer", "mode", activeMode, "added", len(paths), "total", len(ms.InputFiles))
+				if hadNone {
+					ms.ActiveFileIdx = 0
+					a.mu.Unlock()
+					a.probeActiveFile(ctx, activeMode)
+					return nil
+				}
 			}
 		}
 	case "btn_clear_files":
