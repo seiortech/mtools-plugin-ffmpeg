@@ -8,9 +8,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/seiortech/mtools-plugin-ffmpeg/internal/engine"
 	"github.com/seiortech/mtools-plugin-ffmpeg/internal/liveui"
+	"github.com/seiortech/mtools-sdk/job"
 	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
@@ -157,8 +159,8 @@ func (r *ffRunner) Run(ctx context.Context, params pluginapi.RunParams, emit fun
 			return pluginapi.RunResult{JobID: params.JobID}, err
 		}
 		log.Info("transcode started", "input", filepath.Base(inFile), "container", spec.Opts.Container)
-		job := engine.Job{FFmpegPath: ffPath, Plan: plan, Overwrite: spec.Opts.Overwrite}
-		res, err := job.Run(ctx, func(p pluginapi.Progress) {
+		ffJob := engine.Job{FFmpegPath: ffPath, Plan: plan, Overwrite: spec.Opts.Overwrite}
+		res, err := ffJob.Run(ctx, func(p pluginapi.Progress) {
 			p.JobID = params.JobID
 			_ = emit(p)
 		})
@@ -171,6 +173,40 @@ func (r *ffRunner) Run(ctx context.Context, params pluginapi.RunParams, emit fun
 			}
 		} else {
 			log.Info("transcode completed", "input", filepath.Base(inFile), "outputs", len(res.Outputs))
+			if len(res.Outputs) > 0 {
+				histDir := strings.TrimSpace(params.Settings[pluginapi.SettingPluginDataDir])
+				if histDir == "" {
+					histDir = r.dataDir
+				}
+				if histDir != "" {
+					primaryOut := filepath.Clean(res.Outputs[0])
+					cleanOuts := make([]string, 0, len(res.Outputs))
+					for _, o := range res.Outputs {
+						if trimmed := strings.TrimSpace(o); trimmed != "" {
+							cleanOuts = append(cleanOuts, filepath.Clean(trimmed))
+						}
+					}
+					summary := strings.TrimSpace(res.Summary)
+					if summary == "" {
+						summary = "Transcode · " + strings.ToUpper(spec.Opts.Container)
+					}
+					hs := job.NewHistoryStore[job.HistoryEntry](filepath.Join(filepath.Clean(histDir), "history.json"))
+					if herr := hs.Add(job.HistoryEntry{
+						ID:          fmt.Sprintf("ff-rpc-%d", time.Now().UnixNano()),
+						Operation:   engine.ModeConvert,
+						Title:       filepath.Base(primaryOut),
+						Summary:     summary,
+						OutputFile:  primaryOut,
+						OutputDir:   filepath.Dir(primaryOut),
+						Outputs:     cleanOuts,
+						FileCount:   len(cleanOuts),
+						Status:      "done",
+						CompletedAt: time.Now().UTC(),
+					}); herr != nil {
+						log.Warn("failed to persist transcode history", "err", pluginapi.RedactString(herr.Error()))
+					}
+				}
+			}
 		}
 		return res, err
 
@@ -182,7 +218,7 @@ func (r *ffRunner) Run(ctx context.Context, params pluginapi.RunParams, emit fun
 
 func expandHomeDir(p string) string {
 	s := strings.TrimSpace(p)
-	if s == "~" || strings.HasPrefix(s, "~/") {
+	if s == "~" || strings.HasPrefix(s, "~/") || strings.HasPrefix(s, `~\`) {
 		if home, err := os.UserHomeDir(); err == nil {
 			if s == "~" {
 				return home

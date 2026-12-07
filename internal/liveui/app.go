@@ -3,6 +3,7 @@ package liveui
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -12,12 +13,16 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seiortech/mtools-plugin-ffmpeg/internal/engine"
 	"github.com/seiortech/mtools-plugin-ffmpeg/internal/preview"
 	"github.com/seiortech/mtools-plugin-ffmpeg/internal/queue"
+	"github.com/seiortech/mtools-sdk/bindiscover"
+	"github.com/seiortech/mtools-sdk/job"
 	"github.com/seiortech/mtools-sdk/pluginapi"
+	"github.com/seiortech/mtools-sdk/settings"
 )
 
 const (
@@ -161,14 +166,20 @@ type State struct {
 	FullscreenOpen      bool
 
 	// Helpers & settings
+	Lang               string
 	Settings           map[string]string
 	HasFFmpeg          bool
 	HasFFprobe         bool
 	FFmpegPath         string
+	FFmpegVersion      string
 	FFprobePath        string
 	FFmpegDownloading  bool
 	FFmpegDownloadPct  float64
 	FFmpegDownloadMsg  string
+	DetectingFFmpeg    bool
+	DetectModalOpen    bool
+	DetectCandidates   []bindiscover.Candidate
+	DetectSelectedIdx  int
 	OutputDir          string
 	VideoPreviewMode   string
 	TimelineFilmstrip  bool
@@ -190,9 +201,10 @@ type State struct {
 	ActivePreset string
 	Opts         engine.TranscodeOptions
 
-	// Shared Queue & Status
+	// Shared Queue, History & Status
 	QueueItems   []queue.Item
 	QueueRunning bool
+	History      []job.HistoryEntry
 	StatusMsg    string
 	ErrorMsg     string
 }
@@ -310,14 +322,40 @@ type App struct {
 	appSettingsModTime time.Time
 	modeWorkers        map[string]*modeLoadCtrl
 	dlCancel           context.CancelFunc
+	detectCancel       context.CancelFunc
+	detectTimeout      time.Duration
 	hwProbeCancel      context.CancelFunc
 	hwProbingPath      string
 	lastRender         time.Time
 
-	queueMgr *queue.Manager
-	ffCache  cachedBin
-	fpCache  cachedBin
-	hwCache  cachedHWCaps
+	discoverer  bindiscover.Discoverer
+	history     job.HistoryRepository[job.HistoryEntry]
+	historyPath string
+	historySeq  atomic.Uint64
+	queueMgr    *queue.Manager
+	ffCache     cachedBin
+	fpCache     cachedBin
+	hwCache     cachedHWCaps
+}
+
+// SetDiscoverer overrides the binary discovery backend (primarily for tests).
+func (a *App) SetDiscoverer(d bindiscover.Discoverer) {
+	a.mu.Lock()
+	a.discoverer = d
+	a.mu.Unlock()
+}
+
+// SetHistoryRepository injects a custom HistoryRepository (primarily for tests).
+func (a *App) SetHistoryRepository(repo job.HistoryRepository[job.HistoryEntry]) {
+	a.mu.Lock()
+	a.history = repo
+	a.historyPath = ""
+	if repo != nil {
+		a.state.History = repo.All()
+	} else {
+		a.state.History = nil
+	}
+	a.mu.Unlock()
 }
 
 var _ pluginapi.LiveUICloser = (*App)(nil)
@@ -377,6 +415,7 @@ func NewApp(dataDir string) *App {
 	a.queueMgr = queue.NewManager(func(force bool) {
 		a.syncQueueAndRender(force)
 	})
+	a.initHistoryForDirLocked(dataDir)
 	return a
 }
 
@@ -406,10 +445,12 @@ func (a *App) Open(ctx context.Context, params pluginapi.UIOpenParams, session *
 		a.state.ViewportH = params.Viewport.Height
 	}
 	if pDir := strings.TrimSpace(params.Settings[pluginapi.SettingPluginDataDir]); pDir != "" {
-		a.settingsFile = filepath.Join(pDir, "settings.json")
+		a.dataDir = filepath.Clean(pDir)
+		a.settingsFile = filepath.Join(a.dataDir, "settings.json")
 	} else if a.dataDir != "" {
 		a.settingsFile = filepath.Join(a.dataDir, "settings.json")
 	}
+	a.initHistoryForDirLocked(a.dataDir)
 	a.appSettingsFile = strings.TrimSpace(params.Settings["app_settings_file"])
 	if a.settingsFile != "" {
 		if info, err := os.Stat(a.settingsFile); err == nil {
@@ -421,8 +462,10 @@ func (a *App) Open(ctx context.Context, params pluginapi.UIOpenParams, session *
 			a.appSettingsModTime = info.ModTime()
 		}
 	}
+	a.state.Lang = normalizeLang(params.Lang, params.Settings["language"])
 	a.applySettingsLocked(params.Settings, true)
 	a.refreshHelpersLocked(ctx)
+	a.state.History = a.loadHistoryLocked()
 	log := a.loggerLocked()
 	hasFF := a.state.HasFFmpeg
 	hasFP := a.state.HasFFprobe
@@ -472,6 +515,10 @@ func (a *App) Close(ctx context.Context) error {
 		if a.dlCancel != nil {
 			a.dlCancel()
 			a.dlCancel = nil
+		}
+		if a.detectCancel != nil {
+			a.detectCancel()
+			a.detectCancel = nil
 		}
 		if a.hwProbeCancel != nil {
 			a.hwProbeCancel()
@@ -593,6 +640,52 @@ func (a *App) Event(ctx context.Context, ev pluginapi.UIEvent, session *pluginap
 		return nil
 	}
 
+	if ev.Node == "btn_detect_ffmpeg" || ev.Node == "btn_detect_ffmpeg_settings" {
+		a.startBinaryDetectLocked(ctx)
+		tree := RenderTree(a.state)
+		a.mu.Unlock()
+		a.renderTree(tree, true)
+		return nil
+	}
+
+	if ev.Node == "detect_binary_select" && ev.Kind == pluginapi.UIEventSelect {
+		if idx, err := strconv.Atoi(strings.TrimSpace(ev.Value)); err == nil && idx >= 0 && idx < len(s.DetectCandidates) {
+			s.DetectSelectedIdx = idx
+		}
+		tree := RenderTree(a.state)
+		a.mu.Unlock()
+		a.renderTree(tree, true)
+		return nil
+	}
+
+	if ev.Node == "btn_detect_apply" {
+		if s.DetectModalOpen && len(s.DetectCandidates) > 0 {
+			idx := s.DetectSelectedIdx
+			if idx < 0 || idx >= len(s.DetectCandidates) {
+				idx = 0
+			}
+			chosen := s.DetectCandidates[idx]
+			s.DetectModalOpen = false
+			s.DetectCandidates = nil
+			s.DetectSelectedIdx = 0
+			a.applyDetectedFFmpegLocked(ctx, chosen)
+		}
+		tree := RenderTree(a.state)
+		a.mu.Unlock()
+		a.renderTree(tree, true)
+		return nil
+	}
+
+	if ev.Node == "btn_detect_cancel" || (ev.Node == "detect_binary_dialog" && ev.Kind == pluginapi.UIEventClose) {
+		s.DetectModalOpen = false
+		s.DetectCandidates = nil
+		s.DetectSelectedIdx = 0
+		tree := RenderTree(a.state)
+		a.mu.Unlock()
+		a.renderTree(tree, true)
+		return nil
+	}
+
 	if ms.IsMediaLoading() {
 		switch ev.Node {
 		case "root":
@@ -662,9 +755,13 @@ func (a *App) Event(ctx context.Context, ev pluginapi.UIEvent, session *pluginap
 		}
 	case "main_tabs":
 		if ev.Kind == pluginapi.UIEventSelect && ev.Value != "" {
-			if ev.Value == "queue" {
+			switch ev.Value {
+			case "queue":
 				s.ActiveTab = "queue"
-			} else {
+			case "history":
+				s.ActiveTab = "history"
+				s.History = a.loadHistoryLocked()
+			default:
 				s.ActiveTab = "inspector"
 			}
 		}
@@ -1122,8 +1219,35 @@ func (a *App) Event(ctx context.Context, ev pluginapi.UIEvent, session *pluginap
 		a.mu.Unlock()
 		a.queueMgr.ClearCompleted()
 		return nil
+	case "hist_clear":
+		if a.history != nil {
+			if err := a.history.ClearAll(); err != nil {
+				log.Warn("clear history failed", "err", pluginapi.RedactString(err.Error()))
+				s.ErrorMsg = trLang(s.Lang, "Failed to clear history.", "Gagal menghapus riwayat.")
+			} else {
+				s.History = a.loadHistoryLocked()
+				s.StatusMsg = trLang(s.Lang, "History cleared.", "Riwayat dibersihkan.")
+				s.ErrorMsg = ""
+			}
+		}
 
 	default:
+		if strings.HasPrefix(ev.Node, "hist_del_") {
+			targetSafeID := strings.TrimPrefix(ev.Node, "hist_del_")
+			if a.history != nil && targetSafeID != "" {
+				if entryID := resolveHistoryEntryID(s.History, targetSafeID); entryID != "" {
+					if err := a.history.Delete(entryID); err != nil {
+						log.Warn("delete history entry failed", "err", pluginapi.RedactString(err.Error()))
+						s.ErrorMsg = trLang(s.Lang, "Failed to remove history item.", "Gagal menghapus item riwayat.")
+					} else {
+						s.History = a.loadHistoryLocked()
+						s.StatusMsg = trLang(s.Lang, "Removed item from history.", "Item dihapus dari riwayat.")
+						s.ErrorMsg = ""
+					}
+				}
+			}
+			break
+		}
 		if strings.HasPrefix(ev.Node, "q_remove_") {
 			id := strings.TrimPrefix(ev.Node, "q_remove_")
 			a.mu.Unlock()
@@ -1203,6 +1327,11 @@ func (a *App) handleShortcutLocked(ctx context.Context, spec string) bool {
 	switch strings.ToLower(strings.TrimSpace(spec)) {
 	case "escape":
 		s.FullscreenOpen = false
+		if s.DetectModalOpen {
+			s.DetectModalOpen = false
+			s.DetectCandidates = nil
+			s.DetectSelectedIdx = 0
+		}
 	case "space", "k":
 		a.togglePlayPauseLocked(ctx)
 	case "j":
@@ -1446,6 +1575,9 @@ func (a *App) nudgeEndLocked(delta float64) {
 func (a *App) applySettingsLocked(settings map[string]string, isInitial bool) {
 	prev := a.state.Settings
 	a.state.Settings = settings
+	if lang := strings.TrimSpace(settings["language"]); lang != "" && lang != "global" {
+		a.state.Lang = normalizeLang(lang, "")
+	}
 	if isInitial || settings["output_dir"] != prev["output_dir"] || strings.TrimSpace(a.state.OutputDir) == "" {
 		outDir := expandHome(settings["output_dir"])
 		if outDir == "" {
@@ -1487,6 +1619,9 @@ func (a *App) reloadSettingsFromDiskLocked(force bool) bool {
 						for k, v := range loaded {
 							switch tv := v.(type) {
 							case string:
+								if k == "output_dir" && shouldKeepExpandedDir(merged[k], tv) {
+									continue
+								}
 								merged[k] = tv
 							case bool:
 								merged[k] = strconv.FormatBool(tv)
@@ -1510,7 +1645,10 @@ func (a *App) reloadSettingsFromDiskLocked(force bool) bool {
 							merged[pluginapi.SettingLogLevel] = strings.TrimSpace(lvl)
 						}
 						if stDir, ok := appLoaded[pluginapi.SettingSharedToolsDir].(string); ok {
-							merged[pluginapi.SettingSharedToolsDir] = strings.TrimSpace(stDir)
+							trimmed := strings.TrimSpace(stDir)
+							if !shouldKeepExpandedDir(merged[pluginapi.SettingSharedToolsDir], trimmed) {
+								merged[pluginapi.SettingSharedToolsDir] = trimmed
+							}
 						}
 						a.appSettingsModTime = info.ModTime()
 						changed = true
@@ -1529,6 +1667,7 @@ func (a *App) reloadSettingsFromDiskLocked(force bool) bool {
 		a.ffCache = cachedBin{}
 		a.hwCache = cachedHWCaps{}
 		a.hwProbingPath = ""
+		a.state.FFmpegVersion = ""
 	}
 	if merged["ffprobe_path"] != a.state.Settings["ffprobe_path"] ||
 		merged[pluginapi.SettingSharedToolsDir] != a.state.Settings[pluginapi.SettingSharedToolsDir] {
@@ -1766,6 +1905,184 @@ func (a *App) startFFmpegDownloadLocked(parentCtx context.Context) {
 		a.mu.Unlock()
 		a.renderTree(t, true)
 	}()
+}
+
+func (a *App) effectiveSharedToolsDirLocked() string {
+	if a.session != nil {
+		if d := strings.TrimSpace(a.session.SharedToolsDir()); d != "" {
+			return d
+		}
+	}
+	return strings.TrimSpace(a.state.Settings[pluginapi.SettingSharedToolsDir])
+}
+
+func (a *App) startBinaryDetectLocked(parentCtx context.Context) {
+	if a.closed || a.state.DetectingFFmpeg {
+		return
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if a.detectCancel != nil {
+		a.detectCancel()
+	}
+	timeout := a.detectTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	dctx, cancel := context.WithTimeout(pluginapi.WithLogger(parentCtx, a.loggerLocked()), timeout)
+	a.detectCancel = cancel
+
+	configuredPath := strings.TrimSpace(a.state.Settings["ffmpeg_path"])
+	sharedDir := a.effectiveSharedToolsDirLocked()
+	dataDir := a.dataDir
+	disc := a.discoverer
+
+	a.state.DetectingFFmpeg = true
+	a.state.ErrorMsg = ""
+	a.state.StatusMsg = ""
+	a.loggerLocked().Info("FFmpeg binary auto-detect started")
+
+	a.workers.Add(1)
+	go func() {
+		defer a.workers.Done()
+		defer cancel()
+
+		cands := engine.DiscoverFFmpegWith(dctx, disc, configuredPath, sharedDir, dataDir)
+
+		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			return
+		}
+		a.state.DetectingFFmpeg = false
+		if parentCtx.Err() != nil {
+			a.mu.Unlock()
+			return
+		}
+		switch len(cands) {
+		case 0:
+			if errors.Is(dctx.Err(), context.DeadlineExceeded) {
+				a.loggerLocked().Warn("FFmpeg auto-detect timed out")
+				a.state.ErrorMsg = trLang(
+					a.state.Lang,
+					"FFmpeg auto-detect timed out. Click Download FFmpeg to install automatically, or set a custom path in Tool Settings.",
+					"Deteksi otomatis FFmpeg habis waktu. Klik Unduh FFmpeg untuk memasang otomatis, atau atur lokasi kustom di Pengaturan Alat.",
+				)
+			} else {
+				a.loggerLocked().Info("FFmpeg auto-detect found 0 binaries")
+				a.state.ErrorMsg = trLang(
+					a.state.Lang,
+					"No FFmpeg installation found. Click Download FFmpeg to install automatically, or set a custom path in Tool Settings.",
+					"Instalasi FFmpeg tidak ditemukan. Klik Unduh FFmpeg untuk memasang otomatis, atau atur lokasi kustom di Pengaturan Alat.",
+				)
+			}
+		case 1:
+			a.loggerLocked().Info("FFmpeg auto-detect found 1 binary", "source", string(cands[0].Source), "version", cands[0].Version)
+			a.applyDetectedFFmpegLocked(parentCtx, cands[0])
+		default:
+			a.loggerLocked().Info("FFmpeg auto-detect found multiple binaries", "count", len(cands))
+			a.state.DetectCandidates = cands
+			a.state.DetectSelectedIdx = 0
+			a.state.DetectModalOpen = true
+		}
+		tree := RenderTree(a.state)
+		a.mu.Unlock()
+		a.renderTree(tree, true)
+	}()
+}
+
+func (a *App) applyDetectedFFmpegLocked(ctx context.Context, cand bindiscover.Candidate) {
+	ffPath := filepath.Clean(strings.TrimSpace(cand.Path))
+	if ffPath == "" {
+		return
+	}
+	companionFP := engine.FindCompanionFFprobe(ffPath)
+	updateFP := false
+	if companionFP != "" {
+		curFP := strings.TrimSpace(a.state.Settings["ffprobe_path"])
+		if curFP == "" {
+			updateFP = true
+		} else if info, err := os.Stat(curFP); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			updateFP = true
+		}
+	}
+
+	var saveErr error
+	if a.settingsFile != "" {
+		store, err := settings.NewJSONSettingsStore(a.settingsFile, nil)
+		if err != nil {
+			saveErr = err
+		} else {
+			store.Set("ffmpeg_path", ffPath)
+			if updateFP {
+				store.Set("ffprobe_path", companionFP)
+			}
+			saveErr = store.Save()
+			if saveErr == nil {
+				if info, serr := os.Stat(a.settingsFile); serr == nil {
+					a.settingsModTime = info.ModTime()
+				}
+			}
+		}
+	}
+
+	nextSettings := make(map[string]string, len(a.state.Settings)+2)
+	for k, v := range a.state.Settings {
+		nextSettings[k] = v
+	}
+	nextSettings["ffmpeg_path"] = ffPath
+	if updateFP {
+		nextSettings["ffprobe_path"] = companionFP
+	}
+	a.state.Settings = nextSettings
+	a.state.FFmpegVersion = strings.TrimSpace(cand.Version)
+
+	a.ffCache = cachedBin{}
+	a.fpCache = cachedBin{}
+	a.hwCache = cachedHWCaps{}
+	a.hwProbingPath = ""
+	a.refreshHelpersLocked(ctx)
+
+	verLabel := strings.TrimSpace(cand.Version)
+	srcLabel := cand.Source.Label()
+	prefix := trLang(a.state.Lang, "Selected FFmpeg", "FFmpeg dipilih")
+	if verLabel != "" {
+		a.state.StatusMsg = fmt.Sprintf("%s %s (%s)", prefix, verLabel, srcLabel)
+	} else {
+		a.state.StatusMsg = fmt.Sprintf("%s (%s)", prefix, srcLabel)
+	}
+	if saveErr != nil {
+		a.loggerLocked().Warn("failed to persist detected ffmpeg_path", "err", pluginapi.RedactString(saveErr.Error()))
+		a.state.ErrorMsg = trLang(
+			a.state.Lang,
+			"FFmpeg applied for this session, but saving settings.json failed.",
+			"FFmpeg diterapkan untuk sesi ini, tetapi gagal menyimpan settings.json.",
+		)
+	} else {
+		a.state.ErrorMsg = ""
+	}
+}
+
+func normalizeLang(primary, override string) string {
+	for _, raw := range []string{override, primary} {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s == "" || s == "global" {
+			continue
+		}
+		if strings.HasPrefix(s, "id") {
+			return "id"
+		}
+		return "en"
+	}
+	return "en"
+}
+
+func trLang(lang, en, id string) string {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(lang)), "id") {
+		return id
+	}
+	return en
 }
 
 func (a *App) updateLoadingStageLocked(mode string) {
@@ -2198,6 +2515,21 @@ func (a *App) saveHDFrameAsync(ctx context.Context, mode string, sec float64, ta
 			name = filepath.Base(outPath)
 		}
 		err := preview.SaveHDFrame(sctx, ffBin, filePath, sec, outPath)
+		if err == nil {
+			cleanOut := filepath.Clean(outPath)
+			a.recordHistoryEntry(job.HistoryEntry{
+				ID:          a.nextHistoryID(),
+				Operation:   "snapshot",
+				Title:       filepath.Base(cleanOut),
+				Summary:     "HD Frame Snapshot",
+				OutputFile:  cleanOut,
+				OutputDir:   filepath.Dir(cleanOut),
+				Outputs:     []string{cleanOut},
+				FileCount:   1,
+				Status:      "done",
+				CompletedAt: time.Now().UTC(),
+			})
+		}
 		a.mu.Lock()
 		if a.closed {
 			a.mu.Unlock()
@@ -2263,16 +2595,173 @@ func (a *App) startQueue(ctx context.Context) {
 
 	jctx := pluginapi.WithLogger(ctx, log)
 	a.queueMgr.Start(jctx, 1, func(jobCtx context.Context, item queue.Item, onProg func(pluginapi.Progress)) (pluginapi.RunResult, error) {
-		job := engine.Job{
+		j := engine.Job{
 			FFmpegPath: ffBin,
 			Plan:       item.Plan,
 			Overwrite:  item.Spec.Opts.Overwrite,
 		}
-		return job.Run(jobCtx, func(p pluginapi.Progress) {
+		res, err := j.Run(jobCtx, func(p pluginapi.Progress) {
 			p.JobID = item.ID
 			onProg(p)
 		})
+		if err == nil {
+			a.recordQueueSuccess(item, res)
+		}
+		return res, err
 	})
+}
+
+func (a *App) initHistoryForDirLocked(dir string) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return
+	}
+	// Preserve a custom injected repository (historyPath == "" && history != nil).
+	if a.history != nil && a.historyPath == "" {
+		return
+	}
+	target := filepath.Join(filepath.Clean(dir), "history.json")
+	if a.history != nil && a.historyPath == target {
+		return
+	}
+	a.history = job.NewHistoryStore[job.HistoryEntry](target)
+	a.historyPath = target
+}
+
+func (a *App) loadHistoryLocked() []job.HistoryEntry {
+	if a.history == nil {
+		return nil
+	}
+	return a.history.All()
+}
+
+func (a *App) nextHistoryID() string {
+	return fmt.Sprintf("ff-%d-%d", time.Now().UnixNano(), a.historySeq.Add(1))
+}
+
+func (a *App) recordHistoryEntry(entry job.HistoryEntry) {
+	a.mu.Lock()
+	repo := a.history
+	log := a.loggerLocked()
+	a.mu.Unlock()
+	if repo == nil {
+		return
+	}
+	if err := repo.Add(entry); err != nil {
+		log.Warn("failed to persist history entry", "op", entry.Operation, "err", pluginapi.RedactString(err.Error()))
+	}
+	updated := repo.All()
+	a.mu.Lock()
+	if !a.closed {
+		a.state.History = updated
+	}
+	a.mu.Unlock()
+}
+
+func (a *App) recordQueueSuccess(item queue.Item, res pluginapi.RunResult) {
+	outputs := make([]string, 0, len(res.Outputs))
+	for _, out := range res.Outputs {
+		if p := strings.TrimSpace(out); p != "" {
+			outputs = append(outputs, filepath.Clean(p))
+		}
+	}
+	primaryOut := ""
+	outDir := strings.TrimSpace(item.Spec.OutputDir)
+	if len(outputs) > 0 {
+		primaryOut = outputs[0]
+		outDir = filepath.Dir(primaryOut)
+	}
+	op := normalizeMode(item.Spec.Mode)
+	if op == engine.ModeFrames {
+		switch strings.ToLower(strings.TrimSpace(item.Spec.Opts.FramesOp)) {
+		case "gif", "webp":
+			op = "gif"
+		}
+	}
+	title := strings.TrimSpace(item.Title)
+	if primaryOut != "" {
+		title = filepath.Base(primaryOut)
+	}
+	if title == "" {
+		title = op
+	}
+	summary := strings.TrimSpace(res.Summary)
+	if summary == "" {
+		summary = strings.TrimSpace(item.Label)
+	}
+	if summary == "" {
+		if len(outputs) > 1 {
+			summary = fmt.Sprintf("%s · %d files", strings.ToUpper(op), len(outputs))
+		} else {
+			summary = strings.ToUpper(op)
+		}
+	}
+	a.recordHistoryEntry(job.HistoryEntry{
+		ID:          a.nextHistoryID(),
+		Operation:   op,
+		Title:       title,
+		Summary:     summary,
+		OutputFile:  primaryOut,
+		OutputDir:   outDir,
+		Outputs:     outputs,
+		FileCount:   len(outputs),
+		Status:      "done",
+		CompletedAt: time.Now().UTC(),
+	})
+}
+
+func resolveHistoryEntryID(entries []job.HistoryEntry, targetSafeID string) string {
+	// Match exact ID first, then fall back to the same sanitized unique ID sequence
+	// generated by pluginapi.BuildHistorySection so legacy/unusual IDs delete reliably.
+	for _, e := range entries {
+		if e.ID == targetSafeID {
+			return e.ID
+		}
+	}
+	used := make(map[string]bool, len(entries))
+	for i, e := range entries {
+		safe := sanitizeHistoryIDSegment(e.ID, 32)
+		if safe == "" {
+			safe = fmt.Sprintf("item_%d", i)
+		}
+		cand := safe
+		if used[cand] {
+			for n := 2; n < 10000; n++ {
+				suffix := "_" + strconv.Itoa(n)
+				limit := 32 - len(suffix)
+				prefix := safe
+				if len(prefix) > limit {
+					prefix = prefix[:limit]
+				}
+				cand = prefix + suffix
+				if !used[cand] {
+					break
+				}
+			}
+		}
+		used[cand] = true
+		if cand == targetSafeID {
+			return e.ID
+		}
+	}
+	return ""
+}
+
+func sanitizeHistoryIDSegment(raw string, maxBytes int) string {
+	raw = strings.ToLower(strings.TrimSpace(raw))
+	if raw == "" || maxBytes <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i := 0; i < len(raw) && b.Len() < maxBytes; i++ {
+		ch := raw[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.' {
+			b.WriteByte(ch)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return strings.Trim(b.String(), "_")
 }
 
 func (a *App) syncQueueAndRender(force bool) {
@@ -2436,17 +2925,40 @@ func appendUniquePaths(existing, added []string) []string {
 	return existing
 }
 
+func isTildePath(p string) bool {
+	p = strings.TrimSpace(p)
+	return p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`)
+}
+
+// shouldKeepExpandedDir prevents a sidecar disk reload from overwriting a
+// host-expanded absolute directory setting with an empty value or an unexpanded
+// tilde path (sidecar HOME/USERPROFILE points to a private work directory).
+func shouldKeepExpandedDir(existing, incoming string) bool {
+	existing = strings.TrimSpace(existing)
+	if existing == "" || !filepath.IsAbs(existing) {
+		return false
+	}
+	incoming = strings.TrimSpace(incoming)
+	return incoming == "" || isTildePath(incoming)
+}
+
 func expandHome(p string) string {
 	s := strings.TrimSpace(p)
-	if s == "~" || strings.HasPrefix(s, "~/") {
-		if home, err := os.UserHomeDir(); err == nil {
-			if s == "~" {
-				return home
-			}
+	if s == "" {
+		return ""
+	}
+	if s == "~" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Clean(home)
+		}
+		return s
+	}
+	if strings.HasPrefix(s, "~/") || strings.HasPrefix(s, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			return filepath.Join(home, s[2:])
 		}
 	}
-	return s
+	return filepath.Clean(s)
 }
 
 func maxFloat(a, b float64) float64 {

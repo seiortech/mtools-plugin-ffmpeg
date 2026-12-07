@@ -8,9 +8,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/seiortech/mtools-sdk/bindiscover"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -71,5 +74,60 @@ func TestDownloadFileResumableHTTP416AndZipSymlinkGuard(t *testing.T) {
 
 	if err := extractSingleBinaryFromZip(zipPath, "ffmpeg", filepath.Join(tmp, "ffmpeg")); !errors.Is(err, ErrUnsafeArchive) {
 		t.Fatalf("expected ErrUnsafeArchive for symlink entry, got %v", err)
+	}
+}
+
+type fakeDiscoverer struct {
+	gotSpec bindiscover.Spec
+	results []bindiscover.Candidate
+}
+
+func (f *fakeDiscoverer) Discover(_ context.Context, spec bindiscover.Spec) []bindiscover.Candidate {
+	f.gotSpec = spec
+	return f.results
+}
+
+func TestDiscoverFFmpegWithAndFindCompanionFFprobe(t *testing.T) {
+	tmp := t.TempDir()
+	ffName, fpName := "ffmpeg", "ffprobe"
+	if runtime.GOOS == "windows" {
+		ffName, fpName = "ffmpeg.exe", "ffprobe.exe"
+	}
+	ffPath := filepath.Join(tmp, ffName)
+	fpPath := filepath.Join(tmp, fpName)
+	if err := os.WriteFile(ffPath, []byte("ff"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without ffprobe sibling -> empty string.
+	if got := FindCompanionFFprobe(ffPath); got != "" {
+		t.Fatalf("expected empty companion ffprobe when absent, got %q", got)
+	}
+	// With ffprobe sibling -> returns clean absolute path.
+	if err := os.WriteFile(fpPath, []byte("fp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := FindCompanionFFprobe(ffPath); got != fpPath {
+		t.Fatalf("FindCompanionFFprobe = %q, want %q", got, fpPath)
+	}
+	// Relative path rejected.
+	if got := FindCompanionFFprobe("relative/ffmpeg"); got != "" {
+		t.Fatalf("expected empty for relative path, got %q", got)
+	}
+
+	fake := &fakeDiscoverer{
+		results: []bindiscover.Candidate{
+			{Path: ffPath, CanonicalPath: ffPath, Source: bindiscover.SourceSharedTools, Version: "7.1.1"},
+		},
+	}
+	got := DiscoverFFmpegWith(context.Background(), fake, ffPath, tmp, tmp)
+	if len(got) != 1 || got[0].Path != ffPath {
+		t.Fatalf("unexpected candidates: %+v", got)
+	}
+	if len(fake.gotSpec.Names) != 1 || fake.gotSpec.Names[0] != "ffmpeg" || !fake.gotSpec.ProbeVersion {
+		t.Fatalf("unexpected discovery spec: %+v", fake.gotSpec)
+	}
+	if len(fake.gotSpec.VersionArgs) != 1 || fake.gotSpec.VersionArgs[0] != "-version" {
+		t.Fatalf("unexpected version args: %+v", fake.gotSpec.VersionArgs)
 	}
 }

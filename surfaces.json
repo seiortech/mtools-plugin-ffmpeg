@@ -180,14 +180,7 @@
             { "label": "Linux VA-API", "value": "vaapi" }
           ]
         }
-      ],
-      "history": {
-        "title": "Transcode History",
-        "empty_title": "No exports yet",
-        "empty_subtitle": "Completed media exports will appear here.",
-        "show_hide": false,
-        "default_width": 320
-      }
+      ]
     }
   ]
 }

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seiortech/mtools-sdk/bindiscover"
 	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
@@ -47,6 +48,49 @@ func ResolveFFmpeg(customPath, dataDir string, settings map[string]string) (stri
 // ResolveFFprobe resolves ffprobe via settings, shared tools dir, plugin data dir, or system PATH.
 func ResolveFFprobe(customPath, dataDir string, settings map[string]string) (string, error) {
 	return resolveBinary(customPath, dataDir, "ffprobe", settings, ErrMissingFFprobe)
+}
+
+// DiscoverFFmpeg scans for all installed ffmpeg executables across configured path,
+// shared tools, plugin data, PATH, and OS package managers with version probing.
+func DiscoverFFmpeg(ctx context.Context, configuredPath, sharedToolsDir, dataDir string) []bindiscover.Candidate {
+	return DiscoverFFmpegWith(ctx, bindiscover.Default(), configuredPath, sharedToolsDir, dataDir)
+}
+
+// DiscoverFFmpegWith runs FFmpeg discovery using the supplied Discoverer (for tests).
+func DiscoverFFmpegWith(ctx context.Context, d bindiscover.Discoverer, configuredPath, sharedToolsDir, dataDir string) []bindiscover.Candidate {
+	if d == nil {
+		d = bindiscover.Default()
+	}
+	return d.Discover(ctx, bindiscover.Spec{
+		Names:          []string{"ffmpeg"},
+		ConfiguredPath: strings.TrimSpace(configuredPath),
+		SharedToolsDir: strings.TrimSpace(sharedToolsDir),
+		PluginDataDir:  strings.TrimSpace(dataDir),
+		VersionArgs:    []string{"-version"},
+		ProbeVersion:   true,
+	})
+}
+
+// FindCompanionFFprobe checks whether an executable ffprobe binary exists in the
+// same directory as ffmpegPath, returning its clean absolute path or "".
+func FindCompanionFFprobe(ffmpegPath string) string {
+	ff := strings.TrimSpace(ffmpegPath)
+	if ff == "" || !filepath.IsAbs(ff) {
+		return ""
+	}
+	binName := "ffprobe"
+	if runtime.GOOS == "windows" {
+		binName = "ffprobe.exe"
+	}
+	cand := filepath.Clean(filepath.Join(filepath.Dir(ff), binName))
+	info, err := os.Stat(cand)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return ""
+	}
+	if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
+		return ""
+	}
+	return cand
 }
 
 func resolveBinary(customPath, dataDir, baseName string, settings map[string]string, missingErr error) (string, error) {

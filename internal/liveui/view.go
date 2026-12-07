@@ -77,6 +77,8 @@ func RenderTree(s State) pluginapi.UITree {
 
 	if ms.IsMediaLoading() {
 		rootChildren = append(rootChildren, renderLoadingModal(ms))
+	} else if s.DetectModalOpen && len(s.DetectCandidates) > 1 {
+		rootChildren = append(rootChildren, renderDetectBinaryDialog(s))
 	} else if s.FullscreenOpen && ms.Probe != nil && ms.Probe.HasVideo() && ms.PreviewLoaded && !ms.ProxyLoading && !ms.ProxyRequired && s.VideoPreviewMode != VideoPreviewOff {
 		rootChildren = append(rootChildren, renderFullscreenDialog(s, ms))
 	}
@@ -408,6 +410,10 @@ func renderNeedBanner(s State, id, msg, btnLabel string) pluginapi.UINode {
 			},
 		}
 	} else {
+		detectLabel := trLang(s.Lang, "Auto-Detect", "Deteksi Otomatis")
+		if s.DetectingFFmpeg {
+			detectLabel = trLang(s.Lang, "Detecting…", "Mendeteksi…")
+		}
 		children = []pluginapi.UINode{
 			{
 				ID:   id + "_txt",
@@ -419,12 +425,33 @@ func renderNeedBanner(s State, id, msg, btnLabel string) pluginapi.UINode {
 				}),
 			},
 			{
-				ID:   id + "_btn",
-				Kind: pluginapi.UINodeButton,
-				Props: mustProps(pluginapi.UIButtonProps{
-					Label:   btnLabel,
-					Variant: "primary",
+				ID:   id + "_acts",
+				Kind: pluginapi.UINodeRow,
+				Props: mustProps(pluginapi.UIContainerProps{
+					Gap:         8,
+					Align:       "center",
+					NoFillWidth: true,
 				}),
+				Children: []pluginapi.UINode{
+					{
+						ID:   "btn_detect_ffmpeg",
+						Kind: pluginapi.UINodeButton,
+						Props: mustProps(pluginapi.UIButtonProps{
+							Label:    detectLabel,
+							Variant:  "secondary",
+							Disabled: s.DetectingFFmpeg,
+						}),
+					},
+					{
+						ID:   id + "_btn",
+						Kind: pluginapi.UINodeButton,
+						Props: mustProps(pluginapi.UIButtonProps{
+							Label:    btnLabel,
+							Variant:  "primary",
+							Disabled: s.DetectingFFmpeg,
+						}),
+					},
+				},
 			},
 		}
 	}
@@ -1176,7 +1203,7 @@ func renderInspectorSidebar(s State, ms ModeSession) pluginapi.UINode {
 	}
 
 	activeTab := s.ActiveTab
-	if activeTab != "queue" {
+	if activeTab != "queue" && activeTab != "history" {
 		activeTab = "inspector"
 	}
 
@@ -1189,6 +1216,7 @@ func renderInspectorSidebar(s State, ms ModeSession) pluginapi.UINode {
 			Tabs: []pluginapi.SurfaceOption{
 				{Label: "Settings", Value: "inspector"},
 				{Label: fmt.Sprintf("Queue (%d)", len(s.QueueItems)), Value: "queue"},
+				{Label: fmt.Sprintf("%s (%d)", trLang(s.Lang, "History", "Riwayat"), len(s.History)), Value: "history"},
 			},
 		}),
 	}
@@ -1202,12 +1230,17 @@ func renderInspectorSidebar(s State, ms ModeSession) pluginapi.UINode {
 		scrollChildren = append(scrollChildren, statusBox("status_banner", "accent", s.StatusMsg))
 	}
 
-	if activeTab == "queue" {
+	switch activeTab {
+	case "queue":
 		scrollChildren = append(scrollChildren, renderQueuePanel(s))
-	} else {
+	case "history":
+		scrollChildren = append(scrollChildren, renderHistoryPanel(s))
+	default:
 		scrollChildren = append(scrollChildren, renderFilesDrawer(ms, s.FilesExpanded))
 		scrollChildren = append(scrollChildren, dividerNode("div_files"))
 		scrollChildren = append(scrollChildren, renderInspectorPanel(s, ms))
+		scrollChildren = append(scrollChildren, dividerNode("div_engine"))
+		scrollChildren = append(scrollChildren, renderEngineBar(s))
 	}
 
 	stacked := s.ViewportW > 0 && s.ViewportW < 680
@@ -1838,15 +1871,15 @@ func renderSidebarFooter(s State, ms ModeSession) pluginapi.UINode {
 			Disabled: !canExport,
 		}),
 	})
-	if lastOut := lastCompletedOutput(s.QueueItems); lastOut != "" && filepath.IsAbs(lastOut) && filepath.Clean(lastOut) == lastOut && len(lastOut) <= 1024 {
+	if safeOut, ok := pluginapi.SafeShellPath(lastCompletedOutput(s.QueueItems)); ok {
 		actionBtns = append(actionBtns, pluginapi.UINode{
 			ID:   "btn_reveal_last",
 			Kind: pluginapi.UINodeButton,
 			Props: mustProps(pluginapi.UIButtonProps{
 				Label:       "Reveal",
 				Variant:     "secondary",
-				ShellAction: "reveal",
-				ShellPath:   lastOut,
+				ShellAction: pluginapi.ShellActionReveal,
+				ShellPath:   safeOut,
 			}),
 		})
 	}
@@ -2325,17 +2358,19 @@ func renderQueueItem(it queue.Item) pluginapi.UINode {
 
 	var actBtns []pluginapi.UINode
 	if len(it.Outputs) > 0 && it.Status == queue.StatusDone {
-		actBtns = append(actBtns, pluginapi.UINode{
-			ID:   "q_reveal_" + it.ID,
-			Kind: pluginapi.UINodeButton,
-			Props: mustProps(pluginapi.UIButtonProps{
-				Label:       "Reveal",
-				Variant:     "secondary",
-				Height:      28,
-				ShellAction: "reveal",
-				ShellPath:   it.Outputs[0],
-			}),
-		})
+		if safeOut, ok := pluginapi.SafeShellPath(it.Outputs[0]); ok {
+			actBtns = append(actBtns, pluginapi.UINode{
+				ID:   "q_reveal_" + it.ID,
+				Kind: pluginapi.UINodeButton,
+				Props: mustProps(pluginapi.UIButtonProps{
+					Label:       "Reveal",
+					Variant:     "secondary",
+					Height:      28,
+					ShellAction: pluginapi.ShellActionReveal,
+					ShellPath:   safeOut,
+				}),
+			})
+		}
 	}
 	if it.Status != queue.StatusRunning {
 		actBtns = append(actBtns, pluginapi.UINode{
@@ -3060,4 +3095,205 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func renderEngineBar(s State) pluginapi.UINode {
+	engineTitle := trLang(s.Lang, "FFmpeg Engine", "Mesin FFmpeg")
+	statusText := trLang(s.Lang, "Not found", "Tidak ditemukan")
+	statusVariant := "danger"
+	tooltip := ""
+	if s.HasFFmpeg {
+		statusVariant = "muted"
+		if ver := strings.TrimSpace(s.FFmpegVersion); ver != "" {
+			statusText = "FFmpeg " + ver
+		} else if base := filepath.Base(strings.TrimSpace(s.FFmpegPath)); base != "" && base != "." {
+			statusText = "FFmpeg (" + base + ")"
+		} else {
+			statusText = "FFmpeg ready"
+		}
+		tooltip = truncateTooltip(s.FFmpegPath, 256)
+	}
+	detectLabel := trLang(s.Lang, "Auto-Detect", "Deteksi Otomatis")
+	if s.DetectingFFmpeg {
+		detectLabel = trLang(s.Lang, "Detecting…", "Mendeteksi…")
+	}
+
+	return pluginapi.UINode{
+		ID:   "engine_bar",
+		Kind: pluginapi.UINodeRow,
+		Props: mustProps(pluginapi.UIContainerProps{
+			Justify: "between",
+			Align:   "center",
+			Gap:     8,
+		}),
+		Children: []pluginapi.UINode{
+			{
+				ID:   "engine_bar_info",
+				Kind: pluginapi.UINodeColumn,
+				Props: mustProps(pluginapi.UIContainerProps{
+					Gap:         2,
+					Grow:        true,
+					NoFillWidth: true,
+				}),
+				Children: []pluginapi.UINode{
+					{
+						ID:   "engine_bar_title",
+						Kind: pluginapi.UINodeText,
+						Props: mustProps(pluginapi.UITextProps{
+							Text:       engineTitle,
+							Variant:    "muted",
+							FontSize:   12,
+							FontWeight: 600,
+						}),
+					},
+					{
+						ID:   "engine_bar_status",
+						Kind: pluginapi.UINodeText,
+						Props: mustProps(pluginapi.UITextProps{
+							Text:       statusText,
+							Variant:    statusVariant,
+							FontSize:   12,
+							SingleLine: true,
+							Tooltip:    tooltip,
+						}),
+					},
+				},
+			},
+			{
+				ID:   "btn_detect_ffmpeg_settings",
+				Kind: pluginapi.UINodeButton,
+				Props: mustProps(pluginapi.UIButtonProps{
+					Label:    detectLabel,
+					Variant:  "secondary",
+					Height:   28,
+					PaddingX: 10,
+					PaddingY: 4,
+					Disabled: s.DetectingFFmpeg || s.FFmpegDownloading,
+				}),
+			},
+		},
+	}
+}
+
+func renderDetectBinaryDialog(s State) pluginapi.UINode {
+	opts := make([]pluginapi.BinaryPickerOption, 0, len(s.DetectCandidates))
+	for _, c := range s.DetectCandidates {
+		srcLabel := c.Source.Label()
+		lbl := "FFmpeg — " + srcLabel
+		if ver := strings.TrimSpace(c.Version); ver != "" {
+			lbl = fmt.Sprintf("FFmpeg %s — %s", ver, srcLabel)
+		}
+		detail := trLang(
+			s.Lang,
+			"Companion ffprobe: Not found alongside ffmpeg (falls back to ffmpeg -i)",
+			"ffprobe pendamping: Tidak ditemukan di folder yang sama (otomatis memakai ffmpeg -i)",
+		)
+		if fp := engine.FindCompanionFFprobe(c.Path); fp != "" {
+			detail = trLang(
+				s.Lang,
+				"Companion ffprobe: Found alongside ffmpeg",
+				"ffprobe pendamping: Ditemukan di folder yang sama",
+			)
+		}
+		opts = append(opts, pluginapi.BinaryPickerOption{
+			Label:   lbl,
+			Path:    c.Path,
+			Source:  srcLabel,
+			Version: c.Version,
+			Detail:  detail,
+		})
+	}
+	return pluginapi.BuildBinaryPickerDialog(pluginapi.BinaryPickerDialogProps{
+		DialogID:    "detect_binary_dialog",
+		SelectID:    "detect_binary_select",
+		CancelID:    "btn_detect_cancel",
+		ApplyID:     "btn_detect_apply",
+		Title:       trLang(s.Lang, "Select FFmpeg Binary", "Pilih Biner FFmpeg"),
+		Subtitle:    trLang(s.Lang, "Found multiple FFmpeg installations. Choose which binary FFmpeg Studio should use.", "Ditemukan beberapa instalasi FFmpeg. Pilih biner yang akan digunakan Studio FFmpeg."),
+		SelectLabel: trLang(s.Lang, "Detected Installations", "Instalasi Terdeteksi"),
+		PathLabel:   trLang(s.Lang, "Executable Path", "Lokasi Executable"),
+		CancelLabel: trLang(s.Lang, "Cancel", "Batal"),
+		ApplyLabel:  trLang(s.Lang, "Use Selected", "Gunakan Pilihan"),
+		Open:        s.DetectModalOpen,
+		SelectedIdx: s.DetectSelectedIdx,
+		Options:     opts,
+	})
+}
+
+func truncateTooltip(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if s == "" || maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 3 {
+		cut := 0
+		for i := range s {
+			if i > maxBytes {
+				break
+			}
+			cut = i
+		}
+		return s[:cut]
+	}
+	limit := maxBytes - 3
+	cut := 0
+	for i := range s {
+		if i > limit {
+			break
+		}
+		cut = i
+	}
+	return s[:cut] + "..."
+}
+
+func renderHistoryPanel(s State) pluginapi.UINode {
+	items := make([]pluginapi.UIHistoryItem, 0, len(s.History))
+	for _, e := range s.History {
+		revealPath := strings.TrimSpace(e.OutputFile)
+		if revealPath == "" && len(e.Outputs) > 0 {
+			revealPath = strings.TrimSpace(e.Outputs[0])
+		}
+		if revealPath == "" {
+			revealPath = strings.TrimSpace(e.OutputDir)
+		}
+		title := strings.TrimSpace(e.Title)
+		if title == "" && revealPath != "" {
+			title = filepath.Base(revealPath)
+		}
+		if title == "" {
+			title = strings.TrimSpace(e.Summary)
+		}
+		if title == "" {
+			title = strings.TrimSpace(e.Operation)
+		}
+		subtitle := strings.TrimSpace(e.Summary)
+		if subtitle == title {
+			subtitle = strings.TrimSpace(e.Operation)
+		}
+		ts := ""
+		if !e.CompletedAt.IsZero() {
+			ts = e.CompletedAt.Local().Format("2006-01-02 15:04")
+		}
+		items = append(items, pluginapi.UIHistoryItem{
+			ID:         e.ID,
+			Title:      title,
+			Subtitle:   subtitle,
+			Timestamp:  ts,
+			RevealPath: revealPath,
+			CanDelete:  true,
+		})
+	}
+	return pluginapi.BuildHistorySection(pluginapi.UIHistorySectionProps{
+		IDPrefix:    "hist",
+		Title:       trLang(s.Lang, "Export History", "Riwayat Ekspor"),
+		EmptyTitle:  trLang(s.Lang, "No exports yet", "Belum ada ekspor"),
+		EmptyBody:   trLang(s.Lang, "Completed media exports and HD snapshots will appear here.", "Ekspor media dan cuplikan HD yang selesai akan tampil di sini."),
+		ShowLabel:   trLang(s.Lang, "Show", "Tampilkan"),
+		ClearLabel:  trLang(s.Lang, "Clear All", "Hapus Semua"),
+		DeleteLabel: "×",
+		Items:       items,
+	})
 }
