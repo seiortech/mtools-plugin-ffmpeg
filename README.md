@@ -13,13 +13,13 @@ FFmpeg Studio Live UI sidecar plugin for **mtools** (`com.mtools.ffmpeg`).
 
 ```sh
 CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="-s -w" -o dist/bin/tool .
-go run github.com/seiortech/mtools-sdk/cmd/mtools-plugin@v0.2.5 pack \
+go run github.com/seiortech/mtools-sdk/cmd/mtools-plugin@v0.2.11 pack \
   -manifest manifest.json \
   -surfaces surfaces.json \
   -bin dist/bin/tool \
   -key /path/to/key.priv \
   -out dist/com.mtools.ffmpeg.zip
-go run github.com/seiortech/mtools-sdk/cmd/mtools-plugin@v0.2.5 verify \
+go run github.com/seiortech/mtools-sdk/cmd/mtools-plugin@v0.2.11 verify \
   -bundle dist/com.mtools.ffmpeg.zip
 ```
 

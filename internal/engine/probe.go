@@ -472,7 +472,7 @@ func EstimateOutputBytes(probe *MediaProbe, mode string, opts TranscodeOptions, 
 		case "webp":
 			return int64(dur * 250 * 1024), "Animated WebP", true
 		case "contact_sheet":
-			return 600 * 1024, fmt.Sprintf("Contact Sheet (%dx%d)", maxInt(opts.SheetCols, 4), maxInt(opts.SheetRows, 4)), true
+			return 600 * 1024, fmt.Sprintf("Contact Sheet (%dx%d)", max(opts.SheetCols, 4), max(opts.SheetRows, 4)), true
 		default:
 			return 0, "Image Sequence (" + strings.ToUpper(nonEmpty(opts.FrameFormat, "png")) + ")", true
 		}
@@ -584,13 +584,6 @@ func parseFraction(raw string) float64 {
 		}
 	}
 	return 0
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 func nonEmpty(s, fallback string) string {
