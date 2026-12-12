@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -12,6 +13,23 @@ import (
 	"github.com/seiortech/mtools-plugin-ffmpeg/internal/liveui"
 	"github.com/seiortech/mtools-sdk/pluginapi"
 )
+
+func TestVersionMatchesManifest(t *testing.T) {
+	mData, err := os.ReadFile("manifest.json")
+	if err != nil {
+		t.Fatalf("read manifest.json: %v", err)
+	}
+	var m pluginapi.Manifest
+	if err := json.Unmarshal(mData, &m); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	if _, err := pluginapi.CompareVersions(m.Version, m.Version); err != nil {
+		t.Fatalf("manifest version %q invalid: %v", m.Version, err)
+	}
+	if m.Version != pluginVersion {
+		t.Fatalf("pluginVersion = %q, want manifest.json version %q", pluginVersion, m.Version)
+	}
+}
 
 func TestManifestAndSurfacesValid(t *testing.T) {
 	mData, err := os.ReadFile("manifest.json")
@@ -53,11 +71,11 @@ func TestServeLiveRoundtrip(t *testing.T) {
 	identity := pluginapi.InitializeResult{
 		Protocol: pluginapi.Protocol,
 		PluginID: "com.mtools.ffmpeg",
-		Version:  "1.0.0",
+		Version:  pluginVersion,
 	}
 
 	inBuf := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":"jsonrpc-stdio-v1","plugin_id":"com.mtools.ffmpeg","version":"1.0.0"}}`,
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":"jsonrpc-stdio-v1","plugin_id":"com.mtools.ffmpeg","version":%q}}`, pluginVersion),
 		`{"jsonrpc":"2.0","id":2,"method":"ui.open","params":{"tool":"ffmpeg","viewport":{"width":1024,"height":700}}}`,
 		`{"jsonrpc":"2.0","method":"ui.event","params":{"rev":1,"node":"mode_trim","kind":"click"}}`,
 		`{"jsonrpc":"2.0","method":"ui.close","params":{"tool":"ffmpeg"}}`,

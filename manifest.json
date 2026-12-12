@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "com.mtools.ffmpeg",
   "name": "FFmpeg Studio",
-  "version": "1.0.0",
+  "version": "0.0.4",
   "description": "Live UI video & audio converter, visual filmstrip trimmer, stream remuxer, subtitle burner, and GIF/contact-sheet studio powered by FFmpeg.",
   "publisher": {
     "name": "mtools Team"

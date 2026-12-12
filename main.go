@@ -237,6 +237,10 @@ func firstInput(inputs map[string][]string, key string) string {
 	return vals[0]
 }
 
+// pluginVersion is the plugin version matching manifest.json; release builds
+// may inject it via -ldflags "-X main.pluginVersion=<X.Y.Z>".
+var pluginVersion = "0.0.4"
+
 func main() {
 	dataDir := os.Getenv("MTOOLS_PLUGIN_DATA_DIR")
 	if dataDir == "" {
@@ -250,7 +254,7 @@ func main() {
 	identity := pluginapi.InitializeResult{
 		Protocol: pluginapi.Protocol,
 		PluginID: "com.mtools.ffmpeg",
-		Version:  "1.0.0",
+		Version:  pluginVersion,
 	}
 
 	if err := pluginapi.ServeLive(context.Background(), os.Stdin, os.Stdout, identity, runner, app); err != nil {
